@@ -1,6 +1,6 @@
 ---
 title: Concepts
-description: Secrets, names, folders, types, search, the identity check and the activity log.
+description: Secrets, names, folders, types, tags, search, the identity check and the activity log.
 ---
 
 ## Secrets and names
@@ -80,8 +80,14 @@ match somewhere. It's forgiving:
   for that.
 
 `type:login` shows only one type, `cat:work` only one folder, and `tag:1password` only secrets with
-that tag. Tags come from importing: each imported secret is tagged with the app it came from. Other
-words match tags too.
+that tag. Other words match tags too.
+
+## Tags
+
+Tags are labels on a secret, beside its folder, like `work` or `banking`. A secret can have several,
+up to 16. Each imported secret is tagged with the app it came from, like `1password`, and you can add,
+rename and remove tags in the app, on your phone and with `keylo tag`. Case doesn't matter: `Work`
+and `work` are one tag. See [Tags](/docs/organize/#tags).
 
 ## The identity check
 
@@ -121,3 +127,9 @@ on the app's **Security → Activity** tab or with `keylo audit --log`. Entries 
 (`keylo config audit-days`).
 
 The log stays on each device and isn't synced.
+
+Each entry is sealed: it carries a code computed from the entry and the one before it, with a key
+only Keylo on this device can read. So an entry that's changed, removed, reordered or slipped in
+breaks the chain, and `keylo log verify` (or `keylo audit --verify`) says where. Entries from before
+the seals started, and entries removed by the retention setting, are reported as such. It's
+tamper-evident, not tamper-proof: see the [known limits](/docs/security/attack-vectors/#known-limits).

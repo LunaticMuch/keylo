@@ -127,14 +127,37 @@ pub fn export(path: &Path, format: ExportFormat, category: Option<&str>, store: 
     {
         let mut w = csv::WriterBuilder::new().terminator(csv::Terminator::CRLF).from_writer(&mut *buffer);
         w.write_record(header).map_err(csv_err)?;
+        // The password and one-time code columns are written exactly, so they import correctly.
+        let exact = |i: usize| matches!(header[i], "password" | "login_password" | "login_totp");
         for row in &rows {
-            w.write_record(row.iter().map(|v| v.as_str())).map_err(csv_err)?;
+            let cells: Vec<Zeroizing<String>> = row.iter().enumerate().map(|(i, v)| if exact(i) { v.clone() } else { neutralize(v) }).collect();
+            w.write_record(cells.iter().map(|v| v.as_str())).map_err(csv_err)?;
         }
         w.flush().map_err(|e| Error::msg(e.to_string()))?;
     }
     write_private(path, &buffer)?;
 
     Ok(PasswordExport { path: path.display().to_string(), format: format.label().into(), exported: rows.len(), skipped })
+}
+
+/// A cell a spreadsheet would run as a formula (starting with `=`, `+`, `-`, `@`, a tab or a carriage
+/// return) gets a `'` in front, the usual way, so opening the export in Excel or Sheets can't run
+/// what an imported name or note put there. Keylo's import takes the `'` off again.
+fn neutralize(v: &str) -> Zeroizing<String> {
+    if v.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        Zeroizing::new(format!("'{v}"))
+    } else {
+        Zeroizing::new(v.to_string())
+    }
+}
+
+/// [`neutralize`] undone: a cell starting with `'` and then a formula character, as Keylo (and
+/// other apps) write them.
+pub(crate) fn unneutralize(v: &str) -> &str {
+    match v.strip_prefix('\'') {
+        Some(rest) if rest.starts_with(['=', '+', '-', '@', '\t', '\r']) => rest,
+        _ => v,
+    }
 }
 
 fn csv_err(e: csv::Error) -> Error {
@@ -363,5 +386,100 @@ mod tests {
         assert_eq!(ExportFormat::parse("browser"), Some(ExportFormat::Browser));
         assert_eq!(ExportFormat::parse("chrome"), Some(ExportFormat::Browser));
         assert_eq!(ExportFormat::parse("xml"), None);
+    }
+}
+
+/// Adversarial tests: what's in the vault may have come from someone else (an import, a sync), and
+/// the export is opened by other apps.
+#[cfg(test)]
+mod bad_actor {
+    use super::*;
+    use crate::secrets::SecretDraft;
+    use crate::testing;
+
+    // Attack: names, usernames and values holding quotes, commas and CR/LF, to add rows or columns to
+    // the export (CSV structure injection). Defense: every field is quoted as needed, so the file
+    // reads back with one row per secret and every value exactly as stored.
+    #[test]
+    fn quotes_commas_and_newlines_cant_add_rows_or_columns() {
+        let dir = testing::setup();
+        let store = SecretStore::new(Some(&dir), Some(&testing::prefix()));
+        let tricky = [("a\",\"b", "pw\",injected,\"x"), ("line", "one\r\ntwo,\"three\""), ("comma, name", "p,w")];
+        for (name, value) in tricky {
+            let draft = SecretDraft { name: name.into(), value: Zeroizing::new(value.as_bytes().to_vec()), username: Some("u\",x".into()), ..Default::default() };
+            store.save(&draft, None).unwrap();
+        }
+        let types = SecretTypeCatalog::in_dir(&dir);
+        for format in [ExportFormat::Bitwarden, ExportFormat::Browser] {
+            let path = dir.join("out.csv");
+            let r = export(&path, format, None, &store, &types).unwrap();
+            let mut reader = csv::ReaderBuilder::new().from_path(&path).unwrap();
+            let width = reader.headers().unwrap().len();
+            let rows: Vec<csv::StringRecord> = reader.records().map(|r| r.unwrap()).collect();
+            assert_eq!(rows.len(), r.exported, "{format:?}");
+            assert!(rows.iter().all(|row| row.len() == width), "{format:?}");
+            let name_col = if format == ExportFormat::Bitwarden { 3 } else { 0 };
+            for (name, _) in tricky.iter().filter(|(_, v)| format == ExportFormat::Bitwarden || !v.contains('\n')) {
+                assert!(rows.iter().any(|row| &row[name_col] == *name), "{format:?} {name}");
+            }
+            let all: Vec<&str> = rows.iter().flat_map(|row| row.iter()).collect();
+            assert!(all.contains(&"pw\",injected,\"x"), "{format:?}: the value comes back whole");
+        }
+    }
+}
+
+#[cfg(test)]
+mod formula_tests {
+    use super::*;
+    use crate::secrets::SecretDraft;
+    use crate::testing;
+
+    // Attack: an imported (or synced) secret whose name, username, site or note starts like a
+    // spreadsheet formula (=HYPERLINK(…), =cmd|…, @SUM, +, -, a tab), so opening the export in a
+    // spreadsheet runs it. Defense: those cells start with ' (shown as text); the password and
+    // one-time code columns stay exact, and Keylo's import takes the ' off again.
+    #[test]
+    fn formula_cells_are_neutralized_and_come_back_on_import() {
+        let dir = testing::setup();
+        let store = SecretStore::new(Some(&dir), Some(&testing::prefix()));
+        assert_eq!(neutralize("\t=1").as_str(), "'\t=1");
+        assert_eq!(unneutralize("'\t=1"), "\t=1");
+        assert_eq!(unneutralize("'quoted"), "'quoted");
+        let evil = ["=HYPERLINK(\"evil.example\")", "+1+1", "-2+3", "@SUM(A1)", "=cmd|' /C calc'!A0"];
+        for (i, e) in evil.iter().enumerate() {
+            let draft = SecretDraft {
+                name: format!("evil {i}"),
+                value: Zeroizing::new(format!("=pw{i}").into_bytes()),
+                username: Some(e.to_string()),
+                notes: Some(e.to_string()),
+                ..Default::default()
+            };
+            store.save(&draft, None).unwrap();
+        }
+        let types = SecretTypeCatalog::in_dir(&dir);
+        let path = dir.join("out.csv");
+        export(&path, ExportFormat::Bitwarden, None, &store, &types).unwrap();
+        let mut reader = csv::ReaderBuilder::new().from_path(&path).unwrap();
+        let headers = reader.headers().unwrap().clone();
+        let col = |n: &str| headers.iter().position(|h| h == n).unwrap();
+        for row in reader.records().map(|r| r.unwrap()) {
+            for (i, cell) in row.iter().enumerate() {
+                if i == col("login_password") {
+                    assert!(cell.starts_with("=pw"), "the password is exact: {cell}");
+                } else {
+                    assert!(!cell.starts_with(['=', '+', '-', '@', '\t', '\r']), "{cell:?}");
+                }
+            }
+        }
+        // Back in through Keylo's import, into a fresh vault: the same names and usernames.
+        let dir2 = testing::setup();
+        let store2 = SecretStore::new(Some(&dir2), Some(&testing::prefix()));
+        let r = crate::pm_import::import(&path, None, false, &store2).unwrap();
+        assert_eq!(r.imported, evil.len(), "{:?}", r.skipped);
+        for (i, e) in evil.iter().enumerate() {
+            let name = format!("evil {i}");
+            let s = store2.get(&name).unwrap_or_else(|_| panic!("{name}"));
+            assert_eq!(s.info.username.as_deref(), Some(*e));
+        }
     }
 }

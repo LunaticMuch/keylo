@@ -10,6 +10,7 @@ pub mod last_used;
 pub mod profile;
 pub mod apps;
 pub mod approval;
+pub mod audit_chain;
 pub mod backup;
 pub mod binary;
 pub mod browser;
@@ -24,6 +25,10 @@ pub mod desktop_run;
 pub mod diag;
 pub mod doctor;
 pub mod egress;
+/// Entry points for the fuzz targets in fuzz/ (not an API).
+#[doc(hidden)]
+pub mod fuzzing;
+pub mod jsonrpc;
 pub mod error;
 pub mod gate;
 pub mod headless;
@@ -48,10 +53,12 @@ pub mod platform;
 pub mod posture;
 pub mod pm_export;
 pub mod sandbox;
+pub mod sandbox_appcontainer;
 pub mod policy;
 pub mod sandbox_landlock;
 pub mod sandbox_lock;
 pub mod sandbox_profiles;
+pub mod sandbox_sweep;
 pub mod cxf;
 pub mod onepux;
 pub mod pm_import;
@@ -66,6 +73,7 @@ pub mod site_icon;
 pub mod sites;
 pub mod store;
 pub mod sync;
+pub mod tags;
 pub mod totp;
 pub mod types;
 pub mod updates;
@@ -86,3 +94,5 @@ pub fn contains_ic(haystack: &str, needle: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) mod testing;
+#[cfg(test)]
+mod bad_actor;

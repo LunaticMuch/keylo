@@ -112,6 +112,12 @@ An agent you gave a key is prompt-injected, or buggy, and tries to use or leak y
   at all, using a value needs a fresh check.
 - **Its settings file.** Connected agents get a reference to their key, not the key itself; the key
   stays sealed by your OS.
+- **Its own powers.** Inside [`keylo shell`](/docs/keylo-shell/#files-the-agent-cant-change), on
+  Linux and macOS, an agent can't edit its settings, hooks or MCP server lists, your shell startup
+  files, git hooks or the programs on your `PATH`, so it can't give itself new tools or plant
+  something that runs later. That's the kind of attack behind the 2026 Cursor and Claude Code
+  settings bugs (CVE-2026-50548, CVE-2026-50549, CVE-2026-33068). Changes it could still make are
+  undone when the sandbox ends.
 - **After untrusted input.** Once an agent's session has read an API response, downloaded something,
   or reported outside content, a change, a new site or command, or a new secret asks you, even
   within its key. See [After untrusted input](/docs/security/agent-access/#after-untrusted-input-keylo-asks).
@@ -146,8 +152,9 @@ you started**. That's a ceiling for every local secrets manager, and Keylo is bu
   On Windows, it runs in a job it can't leave, and its lock records can't be deleted while it runs.
 - **What's left:** the agent checks are signals; a program that hides them looks like you. A secret
   with no command rule can be used by any program while the vault is unlocked. On Windows,
-  `keylo shell` has no file isolation, its network limit relies on the program honoring the proxy,
-  and a program started through Task Scheduler, WMI or COM runs outside it. On a computer with sync,
+  `keylo shell` has file isolation and a kernel network limit only with `--isolate-fs`, a preview
+  AI agents can't run in yet. Without it, its network limit relies on the program honoring the
+  proxy, and a program started through Task Scheduler, WMI or COM runs outside it. On a computer with sync,
   malware could use this device's keys to approve or remove a device. With **basic** policy signing,
   malware aimed at Keylo could re-sign policy.
 - **Harden:** `hello = always` or a short session; command rules on every secret an agent can reach;
@@ -323,7 +330,10 @@ the folder as untrusted. See [Sync](/docs/sync/).
 
 - **What stops it:** remove it from any other device. It's taken off the roster, and a new vault key
   goes only to the devices left, encrypted to each one. It can't read anything written after that,
-  and anything it writes is ignored. The next time it syncs, it's told it was removed.
+  and anything it writes is ignored. The next time it syncs, it's told it was removed. A removal is
+  for good: a device that was offline follows it when it catches up, and never trusts the removed
+  device again. If it finds that your devices disagree about who was removed, it stops syncing until
+  you add it again from a device you trust.
 - **Changes it made:** while it was trusted, a device can't loosen rules on your other devices on its
   own. Looser site, tool and app-only rules wait for your review on each device; tighter ones apply
   at once. A sync that would delete more than half your secrets is held unless the device says you
@@ -331,7 +341,8 @@ the folder as untrusted. See [Sync](/docs/sync/).
 - **What it did:** **Activity → All devices** and the panic button show what each device shared
   about its own use, so you can see which device read a secret and when. Bursts of reads and reads at
   unusual hours on another device are flagged.
-- **What's left:** it keeps everything it had before you removed it. A secret moved out of a folder
+- **What's left:** it keeps everything it had before you removed it. A device that was offline may
+  stop syncing until you add it again. Keep every device up to date. A secret moved out of a folder
   that has rules arrives without them and without a review. A compromised device can leave its own
   reads out of what it shares, so its shared activity shows what it chose to report, not proof of
   what it didn't do. Its activity that was read before you removed it stays.
@@ -361,8 +372,21 @@ Everything Keylo doesn't stop today, in one place:
 - **The same-user ceiling.** While unlocked, a program running as you can use any secret without
   rules, and can hide the signs that it's an agent.
 - **Admin or root malware** beats every app, Keylo included.
-- **`keylo shell` on Windows** has no file isolation, a cooperative network limit, and doesn't
-  contain programs started through Task Scheduler, WMI or COM.
+- **A command that uses a secret has the value.** Keylo passes it as an environment variable or a
+  temp file, so the program can do anything with it. Redaction hides exact values, and the
+  encodings Keylo itself writes, in what comes back. A value the program changes (base64, reversed,
+  hashed), writes to a file, or sends somewhere else gets past it, and values under 4 characters
+  aren't hidden. [Command rules](/docs/egress-and-command-rules/) limit which programs get a value.
+- **The Windows installer isn't code-signed yet.** Check it with its
+  [checksum or attestation](/docs/install/#verify-a-download). The macOS app and all in-app updates
+  are signed.
+- **`keylo shell` on Windows** has file isolation, write protection and a kernel network limit only
+  with `--isolate-fs` (an AppContainer preview that AI agents, PowerShell and Git Bash can't run in
+  yet). Without it: no file isolation or write protection, a cooperative network limit, and programs
+  started through Task Scheduler, WMI or COM aren't contained.
+- **`keylo shell` on Linux without bubblewrap** (Landlock only) lets UDP and DNS out, can't block a
+  Docker socket, and only undoes changes to git hooks and agent settings in the working folder after
+  the run.
 - **Inside `keylo shell`, site rules are whole sites.** The proxy can't see inside HTTPS, so path
   and method rules don't apply there, and any site the sandbox can reach is a place it could send
   data. Sites that front many others (some CDNs) may also carry traffic meant for another site.
@@ -386,6 +410,13 @@ Everything Keylo doesn't stop today, in one place:
   Unlink browsers you don't use.
 - **Screen lock without the app.** A lock and unlock with no `keylo` command in between isn't seen
   when the app isn't running.
+- **Redaction is for accidents.** A command can still print a value in a form the redactor doesn't
+  know: reversed, hashed, compressed, encrypted, encoded twice, or in pieces. See
+  [what redaction catches](/docs/security/agent-access/#what-redaction-catches).
+- **The activity log is tamper-evident, not tamper-proof.** A program running as you that can unseal
+  its key (as it could read your vault while unlocked) can rewrite it, and putting back an older copy
+  of both the log and its chain record isn't detected. `keylo log verify` catches edits by anything
+  else.
 
 ## How Keylo was reviewed
 

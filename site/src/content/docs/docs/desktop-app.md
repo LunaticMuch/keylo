@@ -37,9 +37,10 @@ title.
 
 ## Secrets
 
-Type to search names, folders, usernames, notes and other non-secret fields. Values are never
-searched. Your folders are listed beside the search, with your pinned folders and secrets and your
-recent secrets below.
+Type to search names, folders, usernames, notes, tags and other non-secret fields. Values are never
+searched. Your folders are listed beside the search, then your tags, with your pinned folders and
+secrets and your recent secrets below. Click a tag to show its secrets; right-click it to rename or
+delete it everywhere (see [Tags](/docs/organize/#tags)).
 
 A long folder list shows its first folders, then **Show N more folders**. **Show fewer** shortens it
 again, and Keylo remembers your choice. Filtering shows every match. Subfolders start closed: open
@@ -60,6 +61,7 @@ panel. In a narrower window, the details slide in over the list. From the detail
 - copy the main value or any field (the clipboard clears itself after 30 seconds);
 - show values, edit, pin, move, push to another vault, or delete;
 - click its icon to change its icon and color;
+- add or remove its tags;
 - see when it was added, when its password last changed, and when it was last used (see
   [Dates](/docs/organize/#dates));
 - copy ready-made `keylo run` commands under **Use it in a command**.
@@ -157,7 +159,8 @@ The **Security** page has six sections, listed down the left side. Score, Setup,
   reach. See [The Passwords page](#the-passwords-page).
 - **Doctor**: finds secrets saved more than once, out-of-date copies, and look-alikes that are
   different accounts, and helps you combine or rename them. See [Doctor](/docs/doctor/).
-- **Activity**: every use of a secret and every change to your vault. Filter it by **All**,
+- **Activity**: every use of a secret and every change to your vault, and every agent request Keylo
+  refused (shown as **Refused a command with** or **Refused an API call with**, with why). Filter it by **All**,
   **Uses** or **Changes**; by who (**Everyone**, **You**, **Agents** or **Approved**); by app or key,
   action and time range. Group it by day, secret, who or program. It updates by itself every few
   seconds while it's open. The refresh button next to the title updates it now.

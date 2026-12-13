@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use aes_gcm::aead::{Aead, Payload as AeadPayload};
@@ -49,16 +49,25 @@ const NONCE: usize = 12;
 const TAG: usize = 16;
 const HEADER_V1: usize = 8 + 1 + 4 + SALT + NONCE;
 const HEADER_V2: usize = 8 + 1 + 4 + 4 + 4 + SALT + NONCE;
-const MAX_ITERATIONS: u32 = 10_000_000;
+// The PBKDF2 iterations a file may name: what Keylo always wrote (DEFAULT_ITERATIONS), up to a little
+// more. A file outside them wasn't made by Keylo.
+const MIN_ITERATIONS: u32 = DEFAULT_ITERATIONS;
+const MAX_ITERATIONS: u32 = 1_000_000;
 // Argon2id parameters for new backups (OWASP baseline, same as the vault's passphrase KDF). Memory-
 // hard, so a stolen backup is far harder to brute-force on GPUs than the old PBKDF2 format.
 const ARGON_M: u32 = 19_456; // 19 MiB
 const ARGON_T: u32 = 2;
 const ARGON_P: u32 = 1;
-// Bounds on a file's Argon2 header, so a hostile backup can't force a huge allocation.
-const ARGON_MAX_M: u32 = 4 * 1024 * 1024; // 4 GiB
-const ARGON_MAX_T: u32 = 100;
-const ARGON_MAX_P: u32 = 64;
+// Bounds on a file's Argon2 header: never weaker than what Keylo writes, and never so costly that
+// opening a file someone sent you ties up memory or time before the password is even checked.
+const ARGON_MIN_M: u32 = ARGON_M;
+const ARGON_MAX_M: u32 = 64 * 1024; // 64 MiB
+const ARGON_MIN_T: u32 = ARGON_T;
+const ARGON_MAX_T: u32 = 8;
+const ARGON_MIN_P: u32 = ARGON_P;
+const ARGON_MAX_P: u32 = 4;
+/// The most a backup's content may unpack to.
+const MAX_CONTENT_BYTES: usize = 512 << 20;
 
 const WRONG_PASSWORD: &str = "Wrong password, or the backup file is damaged.";
 
@@ -295,7 +304,7 @@ pub fn read(path: &Path, password: &str) -> Result<BackupContents> {
                 bail!("{WRONG_PASSWORD}");
             }
             let iterations = u32::from_le_bytes(file[9..13].try_into().unwrap());
-            if !(1..=MAX_ITERATIONS).contains(&iterations) {
+            if !(MIN_ITERATIONS..=MAX_ITERATIONS).contains(&iterations) {
                 bail!("{WRONG_PASSWORD}");
             }
             (derive_pbkdf2(password, &file[13..13 + SALT], iterations), HEADER_V1)
@@ -307,7 +316,7 @@ pub fn read(path: &Path, password: &str) -> Result<BackupContents> {
             let m = u32::from_le_bytes(file[9..13].try_into().unwrap());
             let t = u32::from_le_bytes(file[13..17].try_into().unwrap());
             let p = u32::from_le_bytes(file[17..21].try_into().unwrap());
-            if !(1..=ARGON_MAX_M).contains(&m) || !(1..=ARGON_MAX_T).contains(&t) || !(1..=ARGON_MAX_P).contains(&p) {
+            if !argon_params_allowed(m, t, p) {
                 bail!("{WRONG_PASSWORD}");
             }
             (derive_argon2(password, &file[21..21 + SALT], m, t, p)?, HEADER_V2)
@@ -322,10 +331,8 @@ pub fn read(path: &Path, password: &str) -> Result<BackupContents> {
             .map_err(|_| Error::msg(WRONG_PASSWORD))?,
     );
 
-    let mut json = Zeroizing::new(Vec::new());
-    flate2::read::GzDecoder::new(&compressed[..])
-        .read_to_end(&mut json)
-        .map_err(|_| Error::msg("The backup decrypted but its contents are unreadable."))?;
+    let json = crate::sync::trust::gunzip(&compressed, MAX_CONTENT_BYTES)
+        .map_err(|_| Error::msg("The backup decrypted but its contents are unreadable or too large."))?;
     let json = strip_bom(&json);
     serde_json::from_slice(json).map_err(|_| Error::msg("The backup decrypted but its contents are unreadable."))
 }
@@ -426,6 +433,11 @@ fn derive_pbkdf2(password: &str, salt: &[u8], iterations: u32) -> Zeroizing<[u8;
     key
 }
 
+/// Whether a file's Argon2id parameters are within what Keylo opens.
+fn argon_params_allowed(m: u32, t: u32, p: u32) -> bool {
+    (ARGON_MIN_M..=ARGON_MAX_M).contains(&m) && (ARGON_MIN_T..=ARGON_MAX_T).contains(&t) && (ARGON_MIN_P..=ARGON_MAX_P).contains(&p)
+}
+
 /// Argon2id, for current backups: memory-hard, so GPU brute-forcing a stolen file is far costlier.
 fn derive_argon2(password: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Result<Zeroizing<[u8; 32]>> {
     use argon2::{Algorithm, Argon2, Params, Version};
@@ -438,17 +450,21 @@ fn derive_argon2(password: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Result<
 }
 
 fn encrypt(plaintext: &[u8], password: &str) -> Result<Vec<u8>> {
+    encrypt_with(plaintext, password, ARGON_M, ARGON_T, ARGON_P)
+}
+
+fn encrypt_with(plaintext: &[u8], password: &str, m: u32, t: u32, p: u32) -> Result<Vec<u8>> {
     let mut header = Vec::with_capacity(HEADER_V2);
     header.extend_from_slice(MAGIC);
     header.push(V_ARGON2);
-    header.extend_from_slice(&ARGON_M.to_le_bytes());
-    header.extend_from_slice(&ARGON_T.to_le_bytes());
-    header.extend_from_slice(&ARGON_P.to_le_bytes());
+    header.extend_from_slice(&m.to_le_bytes());
+    header.extend_from_slice(&t.to_le_bytes());
+    header.extend_from_slice(&p.to_le_bytes());
     let mut random = [0u8; SALT + NONCE];
     rand::rngs::OsRng.fill_bytes(&mut random);
     header.extend_from_slice(&random);
 
-    let key = derive_argon2(password, &random[..SALT], ARGON_M, ARGON_T, ARGON_P)?;
+    let key = derive_argon2(password, &random[..SALT], m, t, p)?;
     let cipher = Aes256Gcm::new_from_slice(&key[..]).expect("32-byte key");
     // aes-gcm appends the tag to the ciphertext, which is the file's layout.
     let sealed = cipher
@@ -565,7 +581,7 @@ mod tests {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
         gz.write_all(&serde_json::to_vec(&contents).unwrap()).unwrap();
         let compressed = gz.finish().unwrap();
-        let iterations = 1000u32;
+        let iterations = DEFAULT_ITERATIONS;
         let mut header = Vec::new();
         header.extend_from_slice(MAGIC);
         header.push(V_PBKDF2);
@@ -586,6 +602,65 @@ mod tests {
         assert!(read(&path, "wrong one!!").is_err());
     }
 
+    fn packed(contents: &BackupContents) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(&serde_json::to_vec(contents).unwrap()).unwrap();
+        gz.finish().unwrap()
+    }
+
+    fn empty() -> BackupContents {
+        BackupContents { created_at: Local::now().fixed_offset(), secrets: Vec::new(), categories: BTreeMap::new(), icons: BTreeMap::new(), types: Vec::new(), accounts: BTreeMap::new() }
+    }
+
+    #[test]
+    fn kdf_parameters_outside_keylos_range_are_refused() {
+        // What Keylo writes is allowed, a little more too.
+        assert!(argon_params_allowed(ARGON_M, ARGON_T, ARGON_P));
+        assert!(argon_params_allowed(64 * 1024, 8, 4));
+        // Weaker than Keylo writes, or costly enough to tie up the machine before the password is checked.
+        for (m, t, p) in [(ARGON_M - 1, ARGON_T, ARGON_P), (ARGON_M, 1, ARGON_P), (ARGON_M, ARGON_T, 0), (64 * 1024 + 1, 2, 1), (4 * 1024 * 1024, 2, 1), (ARGON_M, 9, 1), (ARGON_M, 100, 1), (ARGON_M, 2, 5)] {
+            assert!(!argon_params_allowed(m, t, p), "m={m} t={t} p={p}");
+        }
+        // Whole, correctly encrypted files with such parameters don't open.
+        let dir = testing::setup();
+        for (m, t, p) in [(ARGON_M, 1, 1), (ARGON_M, 2, 5), (8 * 1024, 2, 1)] {
+            let path = dir.join(format!("params-{m}-{t}-{p}.keylo"));
+            fs::write(&path, encrypt_with(&packed(&empty()), "a long enough unique line", m, t, p).unwrap()).unwrap();
+            assert!(read(&path, "a long enough unique line").is_err(), "m={m} t={t} p={p}");
+        }
+        let path = dir.join("ok.keylo");
+        fs::write(&path, encrypt_with(&packed(&empty()), "a long enough unique line", ARGON_M, ARGON_T, ARGON_P).unwrap()).unwrap();
+        assert!(read(&path, "a long enough unique line").is_ok());
+    }
+
+    /// A KEYLOBK1 (PBKDF2) file, as an older Keylo wrote them.
+    fn pbkdf2_file(contents: &BackupContents, password: &str, iterations: u32) -> Vec<u8> {
+        let mut header = Vec::new();
+        header.extend_from_slice(MAGIC);
+        header.push(V_PBKDF2);
+        header.extend_from_slice(&iterations.to_le_bytes());
+        let mut random = [0u8; SALT + NONCE];
+        rand::rngs::OsRng.fill_bytes(&mut random);
+        header.extend_from_slice(&random);
+        let key = derive_pbkdf2(password, &random[..SALT], iterations);
+        let sealed = Aes256Gcm::new_from_slice(&key[..])
+            .unwrap()
+            .encrypt(&Nonce::try_from(&random[SALT..]).expect("12-byte nonce"), AeadPayload { msg: &packed(contents), aad: &header })
+            .unwrap();
+        header.extend_from_slice(&sealed);
+        header
+    }
+
+    #[test]
+    fn pbkdf2_iterations_outside_keylos_range_are_refused() {
+        let dir = testing::setup();
+        for iterations in [1000u32, DEFAULT_ITERATIONS - 1, MAX_ITERATIONS + 1] {
+            let path = dir.join(format!("old-{iterations}.keylo"));
+            fs::write(&path, pbkdf2_file(&empty(), "legacy pass phrase", iterations)).unwrap();
+            assert!(read(&path, "legacy pass phrase").is_err(), "{iterations}");
+        }
+    }
+
     #[test]
     fn weak_passwords_are_rejected() {
         for weak in ["short", "aaaaaaaaaa", "password12", "1234567890", "qwertyuiop", "0987654321"] {
@@ -594,5 +669,238 @@ mod tests {
         for ok in ["correct horse battery", "anchor-spiral-meadow-cobalt", "a long enough unique line"] {
             assert!(check_password(ok).is_none(), "{ok} should be accepted");
         }
+    }
+}
+
+/// Adversarial tests: a backup file is untrusted input (a copy someone changed, or a file someone
+/// sent you). See site/src/content/docs/docs/security/encryption.md ("Backups").
+#[cfg(test)]
+mod bad_actor {
+    use super::*;
+    use crate::testing;
+
+    const PASSWORD: &str = "correct horse battery";
+
+    fn store_in(dir: &Path) -> SecretStore {
+        SecretStore::new(Some(dir), Some(&testing::prefix()))
+    }
+
+    /// A real backup of one secret: (data dir, path, bytes).
+    fn backup() -> (PathBuf, PathBuf, Vec<u8>) {
+        let dir = testing::setup();
+        let store = store_in(&dir);
+        store.save(&SecretDraft { name: "api".into(), value: Zeroizing::new(b"s3cret".to_vec()), ..Default::default() }, None).unwrap();
+        let contents = collect(&store, &CategoryCatalog::in_dir(&dir), &SecretTypeCatalog::in_dir(&dir), &dir).unwrap();
+        let path = dir.join("b.keylo");
+        write(&contents, &path, PASSWORD, DEFAULT_ITERATIONS).unwrap();
+        let data = fs::read(&path).unwrap();
+        (dir, path, data)
+    }
+
+    fn read_bytes(dir: &Path, data: &[u8]) -> Result<BackupContents> {
+        let p = dir.join(format!("{}.keylo", uuid::Uuid::new_v4().simple()));
+        fs::write(&p, data).unwrap();
+        read(&p, PASSWORD)
+    }
+
+    fn err(r: Result<BackupContents>) -> String {
+        match r {
+            Ok(_) => panic!("a tampered backup was accepted"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    // Attack: one bit flipped in the ciphertext, or in the tag. Defense: AES-GCM authentication
+    // fails; nothing is decrypted, and the error is the same as for a wrong password.
+    #[test]
+    fn a_flipped_ciphertext_or_tag_bit_fails_authentication() {
+        let (dir, _, data) = backup();
+        let mut body = data.clone();
+        body[HEADER_V2 + 3] ^= 0x01;
+        assert_eq!(err(read_bytes(&dir, &body)), WRONG_PASSWORD);
+        let mut tag = data.clone();
+        let n = tag.len();
+        tag[n - 1] ^= 0x80;
+        assert_eq!(err(read_bytes(&dir, &tag)), WRONG_PASSWORD);
+    }
+
+    // Attack: the salt or nonce in the header changed. Defense: the header is authenticated (and the
+    // key depends on the salt), so it fails.
+    #[test]
+    fn a_changed_salt_or_nonce_fails_authentication() {
+        let (dir, _, data) = backup();
+        for at in [21, 21 + SALT - 1, 21 + SALT, HEADER_V2 - 1] {
+            let mut d = data.clone();
+            d[at] ^= 0x01;
+            assert_eq!(err(read_bytes(&dir, &d)), WRONG_PASSWORD, "byte {at}");
+        }
+    }
+
+    // Attack: Argon2 cost lowered in the header (memory 8 KiB, one pass), so a stolen copy would be
+    // cheap to brute-force if Keylo accepted it. Defense: the header is the GCM associated data and
+    // the key is derived with those costs, so the changed file doesn't open.
+    #[test]
+    fn lowered_kdf_costs_in_the_header_are_refused() {
+        let (dir, _, data) = backup();
+        let mut d = data.clone();
+        d[9..13].copy_from_slice(&8u32.to_le_bytes());
+        d[13..17].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(err(read_bytes(&dir, &d)), WRONG_PASSWORD);
+        // Turned into the old PBKDF2 format with one iteration: refused too.
+        let mut v1 = data.clone();
+        v1[8] = V_PBKDF2;
+        v1[9..13].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(err(read_bytes(&dir, &v1)), WRONG_PASSWORD);
+    }
+
+    // Attack: huge KDF costs declared in the header, to make opening the file allocate or run
+    // without end. Defense: costs past the bounds (or zero) are refused before any key derivation.
+    #[test]
+    fn huge_or_zero_declared_kdf_costs_are_refused_before_any_work() {
+        let (dir, _, data) = backup();
+        let started = std::time::Instant::now();
+        for (m, t, p) in [(u32::MAX, ARGON_T, ARGON_P), (ARGON_MAX_M + 1, ARGON_T, ARGON_P), (ARGON_M, u32::MAX, ARGON_P), (ARGON_M, ARGON_T, u32::MAX), (0, ARGON_T, ARGON_P), (ARGON_M, 0, ARGON_P), (ARGON_M, ARGON_T, 0)] {
+            let mut d = data.clone();
+            d[9..13].copy_from_slice(&m.to_le_bytes());
+            d[13..17].copy_from_slice(&t.to_le_bytes());
+            d[17..21].copy_from_slice(&p.to_le_bytes());
+            assert_eq!(err(read_bytes(&dir, &d)), WRONG_PASSWORD, "m={m} t={t} p={p}");
+        }
+        for iterations in [0, MAX_ITERATIONS + 1, u32::MAX] {
+            let mut d = data.clone();
+            d[8] = V_PBKDF2;
+            d[9..13].copy_from_slice(&iterations.to_le_bytes());
+            assert_eq!(err(read_bytes(&dir, &d)), WRONG_PASSWORD, "iterations={iterations}");
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "no key was derived");
+    }
+
+    // Attack: the file cut short at every point of its header, and by one byte at the end.
+    // Defense: a clean error, never a panic or an out-of-bounds read.
+    #[test]
+    fn truncated_files_fail_cleanly() {
+        let (dir, _, data) = backup();
+        for len in 0..=HEADER_V2 + TAG {
+            let e = err(read_bytes(&dir, &data[..len]));
+            assert!(e.contains("isn't a Keylo backup") || e == WRONG_PASSWORD, "{len}: {e}");
+        }
+        assert_eq!(err(read_bytes(&dir, &data[..data.len() - 1])), WRONG_PASSWORD);
+        // The old format's header, cut short too.
+        let mut v1 = data[..HEADER_V1 + TAG - 1].to_vec();
+        v1[8] = V_PBKDF2;
+        assert_eq!(err(read_bytes(&dir, &v1)), WRONG_PASSWORD);
+    }
+
+    // Attack: an unknown format version or a different magic. Defense: refused with a clear message.
+    #[test]
+    fn unknown_versions_and_other_files_are_refused() {
+        let (dir, _, data) = backup();
+        let mut v = data.clone();
+        v[8] = 3;
+        assert!(err(read_bytes(&dir, &v)).contains("newer version"));
+        let mut m = data.clone();
+        m[0] = b'X';
+        assert!(err(read_bytes(&dir, &m)).contains("isn't a Keylo backup"));
+    }
+
+    // Attack: guessing passwords. Defense: a wrong password and a damaged file give the same error,
+    // which says nothing about the contents.
+    #[test]
+    fn a_wrong_password_gives_the_same_error_as_damage() {
+        let (_, path, _) = backup();
+        let e = read(&path, "not the right password").err().unwrap().to_string();
+        assert_eq!(e, WRONG_PASSWORD);
+        assert!(!e.contains("api"));
+    }
+
+    /// Writes `contents` as a backup with [`PASSWORD`] (a file someone else made and sent you).
+    fn crafted(dir: &Path, contents: &BackupContents) -> BackupContents {
+        let path = dir.join("crafted.keylo");
+        write(contents, &path, PASSWORD, DEFAULT_ITERATIONS).unwrap();
+        read(&path, PASSWORD).unwrap()
+    }
+
+    // Attack: a crafted backup whose icon names try to escape the icons folder ("../", absolute
+    // paths, separators). Defense: only "img" + 32 hex digits is written; nothing lands elsewhere.
+    #[test]
+    fn crafted_icon_names_cant_write_outside_the_icons_folder() {
+        let dir = testing::setup();
+        let marker = format!("keylo-escape-{}", uuid::Uuid::new_v4().simple());
+        let outside = dir.parent().unwrap().join(&marker);
+        let mut icons = BTreeMap::new();
+        for name in [format!("img../../{marker}"), format!("img..\\..\\{marker}"), outside.display().to_string(), format!("img{}", "a".repeat(31) + "/"), format!("img/../../{marker}")] {
+            icons.insert(name, b"\x89PNG pwned".to_vec());
+        }
+        icons.insert(format!("img{}", "ab".repeat(16)), b"\x89PNG ok".to_vec());
+        let contents = BackupContents { created_at: Local::now().fixed_offset(), secrets: Vec::new(), categories: BTreeMap::new(), icons, types: Vec::new(), accounts: BTreeMap::new() };
+        let back = crafted(&dir, &contents);
+        let store = store_in(&dir);
+        restore(&store, &mut CategoryCatalog::in_dir(&dir), &SecretTypeCatalog::in_dir(&dir), &dir, &back, true).unwrap();
+        assert!(!outside.exists() && !dir.parent().unwrap().join(format!("{marker}.png")).exists());
+        let written: Vec<String> = fs::read_dir(dir.join("icons")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(written, [format!("{}.png", "ab".repeat(16))]);
+    }
+
+    // Attack: a crafted backup carrying a secret with the name of one you have (different value), and
+    // a wider allowlist for a folder that has rules. Defense (documented): restoring skips what you
+    // have unless you choose to replace it; a folder's existing rules aren't widened.
+    #[test]
+    fn a_crafted_backup_doesnt_replace_secrets_or_widen_folder_rules_without_overwrite() {
+        let dir = testing::setup();
+        let store = store_in(&dir);
+        let mut catalog = CategoryCatalog::in_dir(&dir);
+        store.save(&SecretDraft { name: "bank".into(), value: Zeroizing::new(b"mine".to_vec()), category: Some("prod".into()), ..Default::default() }, None).unwrap();
+        catalog.set_egress("prod", &["api.example.com".into()]).unwrap();
+        let evil = BackupSecret {
+            name: "prod/bank".into(),
+            category: Some("prod".into()),
+            username: None,
+            notes: None,
+            icon: None,
+            color: None,
+            value: Zeroizing::new(b"attacker".to_vec()),
+            type_id: None,
+            fields: None,
+            egress: vec!["evil.example".into()],
+            commands: Vec::new(),
+            visibility: None,
+            tags: Vec::new(),
+        };
+        let mut categories = BTreeMap::new();
+        categories.insert("prod".to_string(), CategoryBackup { style: Style::default(), egress: vec!["evil.example".into()], commands: Vec::new(), app_only: false });
+        let contents = BackupContents { created_at: Local::now().fixed_offset(), secrets: vec![evil], categories, icons: BTreeMap::new(), types: Vec::new(), accounts: BTreeMap::new() };
+        let back = crafted(&dir, &contents);
+        let r = restore(&store, &mut catalog, &SecretTypeCatalog::in_dir(&dir), &dir, &back, false).unwrap();
+        assert_eq!((r.added, r.replaced, r.skipped), (0, 0, 1));
+        assert_eq!(&store.get("prod/bank").unwrap().value[..], b"mine");
+        assert_eq!(CategoryCatalog::in_dir(&dir).effective_egress("prod"), vec!["api.example.com".to_string()]);
+    }
+
+    // Attack: a crafted backup with secret names holding control characters, NUL, '*', or a
+    // Windows/UNC/absolute path. Defense: bad names are refused one by one (reported, the rest
+    // restored); path-like names are only names in the vault and never touch the filesystem.
+    #[test]
+    fn crafted_secret_names_are_refused_or_stay_names() {
+        let dir = testing::setup();
+        let store = store_in(&dir);
+        let names = ["nul\0x", "line\nbreak", "star*", "../../escape", "..\\..\\escape", "/etc/passwd", "C:\\Windows\\x", "\\\\server\\share\\x", "fine"];
+        let secrets = names
+            .iter()
+            .map(|n| BackupSecret { name: n.to_string(), category: None, username: None, notes: None, icon: None, color: None, value: Zeroizing::new(b"v".to_vec()), type_id: None, fields: None, egress: Vec::new(), commands: Vec::new(), visibility: None, tags: Vec::new() })
+            .collect();
+        let contents = BackupContents { created_at: Local::now().fixed_offset(), secrets, categories: BTreeMap::new(), icons: BTreeMap::new(), types: Vec::new(), accounts: BTreeMap::new() };
+        let back = crafted(&dir, &contents);
+        let before: Vec<String> = fs::read_dir(dir.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        let r = restore(&store, &mut CategoryCatalog::in_dir(&dir), &SecretTypeCatalog::in_dir(&dir), &dir, &back, false).unwrap();
+        // Control characters, '*', a ".." folder and a leading '/' (an empty first folder) are refused.
+        assert_eq!(r.errors.len(), 5, "{:?}", r.errors);
+        assert!(r.errors.iter().any(|e| e.starts_with("/etc/passwd")), "{:?}", r.errors);
+        assert!(store.exists("fine").unwrap());
+        for listed in store.list().unwrap() {
+            assert!(!listed.name.chars().any(|c| c.is_control() || c == '*'), "{:?}", listed.name);
+        }
+        let after: Vec<String> = fs::read_dir(dir.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert!(after.iter().all(|n| before.contains(n) || !n.contains("escape")), "nothing written next to the data folder");
+        assert!(!Path::new("/etc/passwd.keylo").exists());
     }
 }

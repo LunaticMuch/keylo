@@ -90,6 +90,11 @@ pub fn target(url: &str) -> Result<Target, String> {
     if uri.host().map(str::to_ascii_lowercase).as_deref() != Some(host.as_str()) || uri.path() != path {
         return Err("The URL isn't valid.".into());
     }
+    // A port that doesn't fit (`:65536`) parses but has no number: refuse it rather than guess.
+    let names_port = authority.as_str().rsplit_once(']').map_or(authority.as_str(), |(_, rest)| rest).contains(':');
+    if names_port && uri.port_u16().is_none_or(|p| p == 0) {
+        return Err("The URL's port isn't valid.".into());
+    }
     let port = uri.port_u16().unwrap_or(if scheme == "https" { 443 } else { 80 });
     Ok(Target { uri, scheme, host, path, port })
 }
@@ -147,6 +152,19 @@ fn normalize_path(raw: &str) -> Option<String> {
 fn has_encoded_separator(path: &str) -> bool {
     let p = path.to_ascii_uppercase();
     p.contains("%2F") || p.contains("%5C")
+}
+
+/// What a server could still read as a different path than the one checked, refused for path-limited
+/// rules like an encoded separator: a dot segment carrying a matrix parameter (`..;x`, which Java
+/// servers read as `..`), and an encoded `%` (`%252e`, which a server that decodes twice reads as `.`).
+fn has_ambiguous_segment(path: &str) -> bool {
+    let p = path.to_ascii_uppercase();
+    p.contains("%25")
+        || p.split('/').any(|seg| {
+            let head = seg.split(';').next().unwrap_or("");
+            let head = head.split("%3B").next().unwrap_or("");
+            head.len() < seg.len() && matches!(head, "." | "..")
+        })
 }
 
 struct Rule {
@@ -229,7 +247,7 @@ impl Rule {
         if self.path.is_empty() || self.path == "/" {
             return true;
         }
-        if has_encoded_separator(path) {
+        if has_encoded_separator(path) || has_ambiguous_segment(path) {
             return false;
         }
         if self.path.ends_with('/') {
@@ -328,6 +346,12 @@ pub fn reach(ip: std::net::IpAddr) -> Reach {
             if s[0] == 0x2002 {
                 return v4(embedded(s[1], s[2]));
             }
+            // IPv4-compatible (::a.b.c.d, deprecated but still parsed) and IPv4-translated
+            // (::ffff:0:a.b.c.d) addresses carry an IPv4 address too; :: and ::1 fall in here as
+            // 0.0.0.0 and 0.0.0.1, both local.
+            if s[..6] == [0, 0, 0, 0, 0, 0] || s[..6] == [0, 0, 0, 0, 0xffff, 0] {
+                return v4(embedded(s[6], s[7]));
+            }
             // AWS's IPv6 metadata service sits in the unique-local range.
             if a == std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254) {
                 return Reach::Local;
@@ -395,6 +419,50 @@ pub fn valid(rule: &str) -> bool {
 /// A short, human description of a policy, for errors and display.
 pub fn describe(rules: &[String]) -> String {
     rules.join(", ")
+}
+
+// ---------------------------------------------------------------------------- the sandbox's proxy
+
+/// The user name in the sandbox egress proxy's address (the password is the run's token).
+pub const PROXY_USER: &str = "keylo";
+
+/// A new token for one run of the sandbox's egress proxy: only a program given the proxy's address
+/// (with the token in it) can use the proxy, not any other program on this computer.
+pub fn new_proxy_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// The proxy address to give the sandbox: `http://keylo:TOKEN@host:port`. HTTP clients (curl, git,
+/// npm, Python requests, the AWS CLI, Go) send the user and password from it as a
+/// `Proxy-Authorization: Basic` header.
+pub fn proxy_url(endpoint: &str, token: &str) -> String {
+    format!("http://{PROXY_USER}:{token}@{endpoint}")
+}
+
+/// Whether a proxy request's head carries the run's token in `Proxy-Authorization: Basic` (any user
+/// name, the token as the password). Compared in constant time.
+pub fn proxy_auth_ok(head: &str, token: &str) -> bool {
+    use base64::Engine;
+    let Some(value) = head
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("proxy-authorization"))
+        .map(|(_, v)| v.trim())
+    else {
+        return false;
+    };
+    let Some((scheme, cred)) = value.split_once(' ') else { return false };
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return false;
+    }
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(cred.trim()) else { return false };
+    let Some(at) = decoded.iter().position(|&b| b == b':') else { return false };
+    let password = &decoded[at + 1..];
+    !token.is_empty() && crate::access::constant_time_eq(password, token.as_bytes())
 }
 
 #[cfg(test)]
@@ -617,5 +685,26 @@ mod tests {
         assert!(valid("*.github.com"));
         assert!(!valid(""));
         assert!(!valid("   "));
+    }
+}
+
+#[cfg(test)]
+mod proxy_auth_tests {
+    use super::*;
+    use base64::Engine;
+
+    #[test]
+    fn only_the_runs_token_passes() {
+        let b = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let token = new_proxy_token();
+        assert_eq!(token.len(), 48);
+        let head = |h: &str| format!("CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n{h}\r\n");
+        assert!(proxy_auth_ok(&head(&format!("Proxy-Authorization: Basic {}\r\n", b(&format!("keylo:{token}")))), &token));
+        assert!(proxy_auth_ok(&head(&format!("proxy-authorization:basic  {}\r\n", b(&format!("x:{token}")))), &token));
+        for bad in [String::new(), format!("Proxy-Authorization: Basic {}\r\n", b("keylo:nope")), format!("Proxy-Authorization: Basic {}\r\n", b(&token)), format!("Proxy-Authorization: Digest {token}\r\n"), "Proxy-Authorization: Basic !!!\r\n".into()] {
+            assert!(!proxy_auth_ok(&head(&bad), &token), "{bad:?}");
+        }
+        assert!(!proxy_auth_ok(&head(&format!("Proxy-Authorization: Basic {}\r\n", b("keylo:"))), ""));
+        assert_eq!(proxy_url("127.0.0.1:3128", "abc"), "http://keylo:abc@127.0.0.1:3128");
     }
 }

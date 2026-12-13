@@ -143,6 +143,72 @@ keylo rm NAME [--yes]
 
 Delete a secret
 
+## Tags
+
+### `keylo tag list`
+
+```
+keylo tag list [--json]
+```
+
+Every tag with how many secrets have it (also: keylo tags). Find a tag's secrets with keylo list tag:NAME
+
+### `keylo tag show`
+
+```
+keylo tag show NAME
+```
+
+A secret's tags
+
+### `keylo tag add`
+
+```
+keylo tag add NAME TAG...
+```
+
+Add tags to a secret. Tags ignore case (Work and work are one tag; the first spelling is kept). A secret has up to 16 tags of up to 40 characters, 256 bytes in all: they're stored together in one Windows Credential Manager attribute
+
+### `keylo tag rm`
+
+```
+keylo tag rm NAME TAG...
+```
+
+Remove tags from a secret
+
+### `keylo tag add|rm`
+
+```
+keylo tag add|rm TAG... --secret NAME... --category C...
+```
+
+Add or remove tags on several secrets at once: each --secret, and every secret in each --category folder
+
+### `keylo tag set`
+
+```
+keylo tag set NAME [TAG...]
+```
+
+Replace a secret's tags (none: remove them all)
+
+### `keylo tag rename`
+
+```
+keylo tag rename OLD NEW
+```
+
+Rename a tag on every secret that has it (a secret that has both keeps one)
+
+### `keylo tag delete`
+
+```
+keylo tag delete TAG [--yes]
+```
+
+Remove a tag from every secret that has it. The secrets stay
+
 ## Run a command
 
 ### `keylo run`
@@ -151,7 +217,7 @@ Delete a secret
 keylo run --env VAR=NAME [--file VAR=NAME]... [--reveal] -- CMD [ARGS] | --check
 ```
 
-Run CMD with secrets as environment variables; --file writes one to a temp file and sets VAR to its path. Secret values are redacted from the output; --reveal shows them (warned and audited; never for an access key). --check confirms each value arrives without running anything. Started by an AI agent (or with no terminal), it asks for a fresh check instead of riding your unlock
+Run CMD with secrets as environment variables; --file writes one to a temp file and sets VAR to its path (use it for a file's contents, such as a PEM key or a service-account JSON: variables are inherited by every program CMD starts). Secret values are redacted from the output, as they are and base64-, hex-, URL- or JSON-encoded; --reveal shows them (warned and audited; never for an access key). --check confirms each value arrives without running anything. Started by an AI agent (or with no terminal), it asks for a fresh check instead of riding your unlock
 
 NAME:FIELD maps one field (prod-db:password); NAME@ENV picks a per-environment link
 
@@ -161,7 +227,7 @@ NAME:FIELD maps one field (prod-db:password); NAME@ENV picks a per-environment l
 keylo shell [--all | --secret S... --category C...] [--keep-env VAR...] [--no-scrub-env] [--no-shield-fs] [--no-isolate-fs] [--share PATH...] [--no-isolate-net] [--allow-host HOST...] [--profile NAME] [--save-profile NAME] [-- CMD [ARGS]]
 ```
 
-Run CMD (an agent, a build) as a sandboxed, use-only principal: a scoped ephemeral key in a sealed context that can't ride your unlock — use the listed secrets through the broker, never reveal/change them, can't lift the seal. Ambient credential env vars are stripped (--keep-env/--no-scrub-env); cloud CLIs see no ambient logins (--no-shield-fs); --isolate-fs hides your credential dirs via a kernel sandbox (bubblewrap on Linux, sandbox-exec on macOS), --share un-hides one; the network is limited to the secrets' egress hosts plus --allow-host and a known agent's own API (a kernel boundary on Linux via bubblewrap and macOS via sandbox-exec, a cooperative proxy on Windows). Both are ON by default: --no-isolate-fs / --no-isolate-net turn one off (reported in red and audited); --isolate-fs / --isolate-net make a missing backend an error.
+Run CMD (an agent, a build) as a sandboxed, use-only principal: a scoped ephemeral key in a sealed context that can't ride your unlock — use the listed secrets through the broker, never reveal/change them, can't lift the seal. Ambient credential env vars are stripped (--keep-env/--no-scrub-env); cloud CLIs see no ambient logins (--no-shield-fs); --isolate-fs hides your credential dirs via a kernel sandbox (bubblewrap on Linux, sandbox-exec on macOS; on Windows an AppContainer, opt-in with --isolate-fs, a preview that refuses AI agents, shells and PowerShell, which can't run inside yet); write protection keeps your shell startup files, agent settings and hooks, git hooks and config, PATH folders and Keylo's own files read-only (on even with --no-isolate-fs; a change it can't block is undone when the sandbox ends); --share PATH un-hides a path or lets the sandbox write it; the network is limited to the secrets' egress hosts plus --allow-host and a known agent's own API (a kernel boundary on Linux via bubblewrap, macOS via sandbox-exec and Windows with --isolate-fs via the AppContainer; otherwise a cooperative proxy on Windows). Both are ON by default (on Windows, file isolation needs --isolate-fs): --no-isolate-fs / --no-isolate-net turn one off (reported in red and audited); --isolate-fs / --isolate-net make a missing backend an error.
 
 --save-profile NAME keeps these settings; --profile NAME (or a plain keylo shell in that folder) starts them again, running claude unless a command was saved
 
@@ -566,6 +632,14 @@ The audit log: every use of a secret and every change to the vault (add, edit, d
 ### `keylo audit`
 
 ```
+keylo audit --verify [--json]
+```
+
+Check that the audit log wasn't changed outside Keylo: each entry is sealed into a chain, so a changed, removed, reordered or added entry shows. Same as 'keylo log verify'
+
+### `keylo audit`
+
+```
 keylo audit --readers [--secret NAME] [--days N] [--json]
 ```
 
@@ -618,6 +692,14 @@ keylo log [--lines N] [--level error|warn|info] [--follow] [--json] | --path | -
 ```
 
 Keylo's diagnostic log: recent errors and warnings from the app, this command and the MCP servers (never secret values). --follow keeps printing new entries
+
+### `keylo log verify`
+
+```
+keylo log verify [--json]
+```
+
+Check the audit log's seals: that no entry was changed, removed, reordered or added outside Keylo since it started sealing them (exit code 1 if one was)
 
 ### `keylo mcp`
 

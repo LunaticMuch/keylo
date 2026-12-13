@@ -1,6 +1,6 @@
 ---
 title: How agents use secrets
-description: AI agents use your secrets through Keylo, without ever reading them.
+description: AI agents use your secrets through Keylo, without Keylo handing them the values.
 ---
 
 AI coding agents, such as Claude Code, Cursor or Copilot, run commands and call APIs for you. Those
@@ -9,7 +9,8 @@ need credentials, and the usual ways of giving them leak:
 - **`.env` files** sit in plain text next to your code. Agents read them, repeat them and sometimes
   commit them.
 - **Pasting a key into the chat** puts it in the conversation, its logs, and the AI provider's servers.
-- **Environment variables** reach every program you start, and an agent that runs `env` prints them all.
+- **Environment variables** reach every program you start, and an agent that runs `env` prints them
+  all. They're also the first thing a malicious package collects when it runs its install script.
 - **Command output** often repeats tokens back (`curl -v`, debug logs, error messages), straight into
   the agent's context.
 
@@ -29,7 +30,8 @@ You've saved your database login in Keylo as `prod-db`. You ask Claude Code to r
 3. **Keylo checks the agent's access key.** If `prod-db` isn't covered, Keylo asks you first.
 4. **Keylo runs the command** with the value in `DATABASE_URL`. If the value shows up in the output,
    Keylo replaces it with `[keylo:prod-db]` before the agent sees it.
-5. **Keylo records the use** in the activity log.
+5. **Keylo records the use** in the activity log. A request Keylo refuses (you said no, or a rule
+   doesn't allow it) is recorded too.
 
 <figure class="diagram" data-diagram="agents-flow">
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 384" role="img" aria-label="The agent finds prod-db by name, asks Keylo to run npm run migrate with DATABASE_URL set from it; Keylo checks the key, starts the command with the value, and returns the output with the value replaced by [keylo:prod-db]. The use is logged.">
@@ -64,7 +66,10 @@ You've saved your database login in Keylo as `prod-db`. You ask Claude Code to r
 <figcaption>The value travels from Keylo to the command. The agent only ever gets names, fields and output.</figcaption>
 </figure>
 
-There's no tool that returns a value. An agent can use a secret, but can't read it.
+There's no tool that returns a value. An agent can use a secret, but Keylo never hands it the value.
+The command it runs does get the value, so put [command rules](/docs/egress-and-command-rules/) on
+secrets an agent can use. Redaction hides exact values in output, not a value a program changes or
+writes to a file; see the [known limits](/docs/security/attack-vectors/#known-limits).
 
 ## Calling an API
 
@@ -83,6 +88,22 @@ keylo run --file GOOGLE_APPLICATION_CREDENTIALS=google-sa -- gcloud auth activat
 ```
 
 Agents use the `files` option of `run_with_secrets` the same way.
+
+Prefer a file for anything shaped like one, even when a program could also take it as a variable.
+Every process a command starts inherits its environment variables, including a dependency's install
+script, and worms that spread through package registries harvest exactly those. A file's path is
+less useful to them, and the file is gone when the command ends. If you pass a PEM key, a
+service-account JSON or a kubeconfig as a variable, Keylo still runs the command and adds a note
+suggesting `--file` (or `files`).
+
+To keep exposure small:
+
+- Give a command only the secrets it needs, and only for that command (`keylo run`, not a shell you
+  export variables into).
+- Use [command rules](/docs/egress-and-command-rules/) so a secret goes only to the program meant
+  for it, and [site rules](/docs/egress-and-command-rules/) so it can only be sent where it belongs.
+- Install dependencies without secrets in the environment, and run untrusted code in
+  [`keylo shell`](/docs/keylo-shell/).
 
 ## Approvals
 

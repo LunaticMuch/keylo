@@ -427,9 +427,21 @@ fn run_entries(read: (String, Vec<Entry>, Vec<SkippedRow>), category: Option<&st
     for (i, raw_entry) in entries.iter().enumerate() {
         let (pk_ids, id) = (&ids[i].0, ids[i].1);
         let base = name_for(raw_entry);
-        let category = if raw_entry.folder_is_path { clean_path(&raw_entry.folder) } else { clean_category(&raw_entry.folder) }
-            .or_else(|| default_category.clone())
-            .or_else(|| organizer.as_mut().and_then(|o| o.folder_for(&raw_entry.url)));
+        let row_folder = if raw_entry.folder_is_path { clean_path(&raw_entry.folder) } else { clean_category(&raw_entry.folder) };
+        let (category, base) = match &default_category {
+            // A folder you chose holds everything imported: the row's own folder, or a path in its
+            // title (how a Keylo export writes a secret's full name), goes inside it.
+            Some(chosen) => {
+                let (sub, leaf) = match base.rsplit_once('/') {
+                    Some((parent, leaf)) => (Some(parent.to_string()), leaf.to_string()),
+                    None => (row_folder, base),
+                };
+                (Some(sub.map_or_else(|| chosen.clone(), |s| format!("{chosen}/{s}"))), leaf)
+            }
+            // Otherwise a title's path is the secret's full name (so a Keylo export comes back as it
+            // was), else the row's folder, else one for its kind of site.
+            None => (row_folder.or_else(|| organizer.as_mut().and_then(|o| o.folder_for(&raw_entry.url))), base),
+        };
         let tags = crate::store::normalize_tags(&std::iter::once(source.clone()).chain(raw_entry.tags.iter().cloned()).collect::<Vec<_>>());
 
         // Its passkeys, each a secret of its own beside the login.
@@ -830,7 +842,7 @@ impl Columns {
     }
 }
 
-fn read(path: &Path) -> Result<(String, Vec<Entry>, Vec<SkippedRow>)> {
+pub(crate) fn read(path: &Path) -> Result<(String, Vec<Entry>, Vec<SkippedRow>)> {
     if is_json(path) {
         return read_bitwarden_json(path);
     }
@@ -862,14 +874,16 @@ fn read(path: &Path) -> Result<(String, Vec<Entry>, Vec<SkippedRow>)> {
             }
         };
         let get = |col: Option<usize>| col.and_then(|i| record.get(i)).unwrap_or("").to_string();
+        // Text cells a spreadsheet-safe export started with ' (see pm_export); never the password.
+        let text = |col: Option<usize>| crate::pm_export::unneutralize(col.and_then(|i| record.get(i)).unwrap_or("")).to_string();
         let mut e = Entry {
-            title: get(c.title).trim().to_string(),
-            url: get(c.url).trim().to_string(),
-            username: get(c.username).trim().to_string(),
+            title: text(c.title).trim().to_string(),
+            url: text(c.url).trim().to_string(),
+            username: text(c.username).trim().to_string(),
             password: zeroize::Zeroizing::new(get(c.password)),
             totp: zeroize::Zeroizing::new(get(c.totp)),
-            notes: zeroize::Zeroizing::new(get(c.notes)),
-            folder: get(c.folder),
+            notes: zeroize::Zeroizing::new(text(c.notes)),
+            folder: text(c.folder),
             note_only: false,
             folder_is_path: false,
             row,
@@ -1069,7 +1083,10 @@ fn name_for(e: &Entry) -> String {
     };
     let cleaned: String = raw.chars().map(|c| if c == '*' || c.is_control() { ' ' } else { c }).collect();
     let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    cleaned.chars().take(MAX_NAME_LENGTH - 24).collect::<String>().trim().to_string()
+    // A path in the title keeps its folders, without empty, "." or ".." parts ("../x" → "x").
+    let cleaned = cleaned.split('/').map(str::trim).filter(|p| !p.is_empty() && *p != "." && *p != "..").collect::<Vec<_>>().join("/");
+    let cut = cleaned.chars().take(MAX_NAME_LENGTH - 24).collect::<String>().trim().trim_end_matches('/').to_string();
+    if cut.is_empty() { "imported login".into() } else { cut }
 }
 
 /// A clear name for a row, in its folder: "github", else "github (octocat)", then "github 2",
@@ -1119,7 +1136,7 @@ fn clean_path(path: &str) -> Option<String> {
     let parts: Vec<String> = path
         .split(['/', '\\'])
         .map(|p| p.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string())
-        .filter(|p| !p.is_empty())
+        .filter(|p| !p.is_empty() && p != "." && p != "..")
         .collect();
     let joined: String = parts.join("/").chars().take(MAX_CATEGORY_LENGTH).collect();
     Some(joined.trim_end_matches('/').trim().to_string()).filter(|c| !c.is_empty())
@@ -1183,7 +1200,7 @@ impl Organizer {
 
 /// A folder, group or tag as a category: KeePass "Root/Work/Cloud" → "Cloud"; "Root" alone → none.
 fn clean_category(folder: &str) -> Option<String> {
-    let last = folder.split(['/', '\\']).map(str::trim).filter(|p| !p.is_empty()).last()?;
+    let last = folder.split(['/', '\\']).map(str::trim).rfind(|p| !p.is_empty() && *p != "." && *p != "..")?;
     if last.eq_ignore_ascii_case("root") {
         return None;
     }
@@ -1480,12 +1497,13 @@ mod tests {
         assert_eq!(detect(&path).as_deref(), Some("1Password"));
         let r = import(&path, Some("Imported"), false, &s).unwrap();
         assert_eq!((r.format.as_str(), r.imported), ("1Password", 3), "{:?}", r.skipped.iter().map(|x| &x.reason).collect::<Vec<_>>());
-        let gh = s.find("Personal/GitHub").unwrap().unwrap();
+        // Each vault is a folder inside the one chosen for the import.
+        let gh = s.find("Imported/Personal/GitHub").unwrap().unwrap();
         assert_eq!((gh.type_id.as_deref(), gh.tags.clone()), (Some("login"), vec!["1password".to_string(), "dev".to_string()]));
-        let server = s.find("Work/Build box").unwrap().unwrap();
+        let server = s.find("Imported/Work/Build box").unwrap().unwrap();
         assert_eq!((server.type_id.as_deref(), server.username.as_deref()), (Some("server"), Some("admin")));
         assert_eq!(server.fields.get("url").map(String::as_str), Some("https://ci.example"));
-        assert_eq!(s.find("Work/Door code").unwrap().unwrap().type_id.as_deref(), Some("note"));
+        assert_eq!(s.find("Imported/Work/Door code").unwrap().unwrap().type_id.as_deref(), Some("note"));
 
         // Again: all there already.
         let again = plan(&path, None, &s).unwrap();
@@ -1620,5 +1638,162 @@ mod tests {
         assert_eq!(r.imported, 2);
         assert_eq!(password_of(&s, "Netflix"), "first");
         assert_eq!(password_of(&s, "Netflix (old)"), "second");
+    }
+}
+
+
+/// Adversarial tests: a password-manager export is untrusted input (a file someone sent you, or one
+/// a malicious tool wrote). See site/src/content/docs/docs/import-export-backup.md ("The review").
+#[cfg(test)]
+mod bad_actor {
+    use super::*;
+    use crate::testing;
+
+    fn store() -> SecretStore {
+        let dir = testing::setup();
+        SecretStore::new(Some(&dir), Some(&testing::prefix()))
+    }
+
+    fn file(ext: &str, content: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("keylo-pm-bad-{}.{ext}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&p, content).unwrap();
+        p
+    }
+
+    fn names(s: &SecretStore) -> Vec<String> {
+        s.list().unwrap().into_iter().map(|i| i.name).collect()
+    }
+
+    // Attack: rows named like paths ("../x", "..\x", "/etc/x", "C:\x", "\\server\share"), hoping the
+    // import writes files there, or lands them outside the folder you chose. Defense: a name is only
+    // a name in the vault: nothing is written to the filesystem; "." and ".." and empty parts are
+    // dropped, and everything lands inside the chosen folder.
+    #[test]
+    fn path_like_names_never_touch_the_filesystem() {
+        let s = store();
+        let m = format!("keylo-escape-{}", uuid::Uuid::new_v4().simple());
+        let csv = format!(
+            "name,url,username,password,note\n../{m},https://a.example,u1,p1,\n..\\{m},https://b.example,u2,p2,\n/etc/{m},https://c.example,u3,p3,\nC:\\{m},https://d.example,u4,p4,\n\\\\server\\share\\{m},https://e.example,u5,p5,\n"
+        );
+        let f = file("csv", &csv);
+        let r = import(&f, Some("Imported"), false, &s).unwrap();
+        assert_eq!(r.imported, 5, "{:?}", r.skipped);
+        for n in names(&s) {
+            assert!(n.starts_with("Imported/") && !n.split('/').any(|p| p == ".." || p == "."), "{n}");
+        }
+        let tmp = std::env::temp_dir();
+        for place in [tmp.join(&m), tmp.parent().unwrap_or(&tmp).join(&m), s.data_dir().join(&m), s.data_dir().parent().unwrap().join(&m)] {
+            assert!(!place.exists(), "{}", place.display());
+        }
+        assert!(!std::path::Path::new(&format!("/etc/{m}")).exists());
+        // Backslashes aren't folder separators: those stay in the folder chosen for the import.
+        for n in names(&s).iter().filter(|n| n.contains('\\')) {
+            assert!(n.starts_with("Imported/"), "{n}");
+        }
+    }
+
+    // Attack: NUL, newlines, escape sequences and '*' (Credential Manager's wildcard) in names and
+    // folders. Defense: they're replaced or dropped, so every stored name is clean.
+    #[test]
+    fn control_characters_in_names_and_folders_are_cleaned() {
+        let s = store();
+        let csv = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n\
+                   \"Wo\x07rk/\x1b[31mRed\",,login,\"nul\0name\",,,0,https://a.example,u1,p1,\n\
+                   ,,login,\"two\nlines\",,,0,https://b.example,u2,p2,\n\
+                   ,,login,\"esc\x1b[2Jclear\",,,0,https://c.example,u3,p3,\n\
+                   ,,login,\"st*r\",,,0,https://d.example,u4,p4,\n";
+        let f = file("csv", csv);
+        let r = import(&f, None, false, &s).unwrap();
+        assert_eq!(r.format, "Bitwarden");
+        assert_eq!(r.imported, 4, "{:?}", r.skipped);
+        for n in names(&s) {
+            assert!(!n.chars().any(|c| c.is_control() || c == '*'), "{n:?}");
+        }
+        assert!(names(&s).iter().any(|n| n.starts_with("Work/[31mRed/")), "{:?}", names(&s));
+    }
+
+    // Attack: an export row with the name of a login you have, for another account, or for the same
+    // account with another password. Defense (documented): nothing of yours is written over without
+    // a choice; the other account is added under a clearer name, and a newer password is kept out
+    // unless you chose to update.
+    #[test]
+    fn rows_named_like_your_logins_never_replace_them_silently() {
+        let s = store();
+        let mine = file("csv", "name,url,username,password,note\ngithub.com,https://github.com/login,me,mine,\n");
+        import(&mine, Some("Imported"), false, &s).unwrap();
+        let theirs = file("csv", "name,url,username,password,note\ngithub.com,https://github.com/login,attacker,evil,\ngithub.com,https://github.com/login,me,changed,\n");
+        let r = import(&theirs, Some("Imported"), false, &s).unwrap();
+        let statuses: Vec<Status> = r.items.iter().map(|i| i.status).collect();
+        assert_eq!(statuses, [Status::Other, Status::Newer]);
+        assert_eq!(r.items[1].choice, Choice::Keep);
+        let kept = s.get("Imported/github.com").unwrap();
+        assert_eq!(kept.info.username.as_deref(), Some("me"));
+        assert!(String::from_utf8_lossy(&kept.value).contains("mine"));
+        assert!(!String::from_utf8_lossy(&kept.value).contains("changed"));
+        assert!(names(&s).contains(&"Imported/github.com (attacker)".to_string()), "{:?}", names(&s));
+    }
+
+    // Attack: a Bitwarden JSON export nested tens of thousands of levels deep (a stack overflow).
+    // Defense: the JSON reader's depth limit refuses it with a clean error.
+    #[test]
+    fn deeply_nested_json_fails_cleanly() {
+        let s = store();
+        let depth = 100_000;
+        let json = format!("{{\"encrypted\":false,\"items\":[{}{}]}}", "[".repeat(depth), "]".repeat(depth));
+        let f = file("json", &json);
+        let e = plan(&f, None, &s).expect_err("refused").to_string();
+        assert!(e.contains("isn't an export Keylo can read"), "{e}");
+        let nested_obj = format!("{{\"items\":[{{\"type\":1,\"name\":\"x\",\"login\":{}1{}}}]}}", "{\"a\":".repeat(depth), "}".repeat(depth));
+        assert!(plan(&file("json", &nested_obj), None, &s).is_err());
+    }
+
+    // Attack: an import file with a huge field (a multi-megabyte name, folder and note). Defense: the
+    // name and folder are cut to the store's limits; the row never fails the whole import.
+    #[test]
+    fn huge_fields_are_cut_or_refused_per_row() {
+        let s = store();
+        let long = "x".repeat(2 * 1024 * 1024);
+        let csv = format!("folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n{long},,login,{long},{long},,0,https://a.example,u,p,\n,,login,ok,,,0,https://b.example,u,p,\n");
+        let r = import(&file("csv", &csv), None, false, &s).unwrap();
+        assert!(r.imported >= 1, "{:?}", r.skipped);
+        for i in s.list().unwrap() {
+            assert!(i.name.chars().count() <= crate::store::MAX_NAME_LENGTH + MAX_CATEGORY_LENGTH + 1, "{}", i.name.len());
+        }
+        assert!(s.exists("ok").unwrap());
+    }
+
+    // Attack: a CXF export whose collections nest far deeper than any app makes. Defense: the JSON
+    // depth limit refuses it cleanly (no stack overflow in the collection walk).
+    #[test]
+    fn deeply_nested_cxf_collections_fail_cleanly() {
+        let s = store();
+        let depth = 20_000;
+        let coll = format!("{}{{\"title\":\"leaf\"}}{}", "{\"title\":\"c\",\"subCollections\":[".repeat(depth), "]}".repeat(depth));
+        let json = format!("{{\"version\":{{\"major\":1}},\"accounts\":[{{\"collections\":[{coll}],\"items\":[]}}]}}");
+        assert!(plan_cxf(&json, None, &s).is_err());
+    }
+
+    // Attack: titles with "/" to place logins outside the folder you chose for the import (over your
+    // own folders), or a Bitwarden folder doing the same. Defense: with a folder chosen, everything
+    // lands inside it: a title's path and the row's folder go under it. Without one, a Keylo export
+    // comes back with the same full names.
+    #[test]
+    fn titles_with_slashes_stay_inside_the_chosen_folder() {
+        let s = store();
+        let csv = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n\
+                   Work,,login,Work/github,,,0,https://github.com,me,p1,\n\
+                   ,,login,Banking/chase,,,0,https://chase.com,me,p2,\n\
+                   Personal,,login,mail,,,0,https://mail.example,me,p3,\n";
+        let f = file("csv", csv);
+        import(&f, Some("From Bob"), false, &s).unwrap();
+        let mut got = names(&s);
+        got.sort();
+        assert_eq!(got, ["From Bob/Banking/chase", "From Bob/Personal/mail", "From Bob/Work/github"]);
+        // Re-importing a Keylo export without choosing a folder keeps the full names.
+        let s2 = store();
+        import(&f, None, false, &s2).unwrap();
+        let mut got = names(&s2);
+        got.sort();
+        assert_eq!(got, ["Banking/chase", "Personal/mail", "Work/github"]);
     }
 }

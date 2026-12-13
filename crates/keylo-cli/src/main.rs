@@ -14,9 +14,12 @@ mod policy_cmd;
 mod proxy;
 mod runner;
 mod sync_cmd;
+mod tag_cmd;
 mod taint;
 mod terminal;
 mod vaults;
+#[cfg(windows)]
+mod win_sandbox;
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -42,7 +45,7 @@ const FLAGS: &[&str] = &[
     "clip", "yes", "overwrite", "delete-originals", "flat", "plain", "all", "json", "force", "dry-run",
     "password-stdin", "both", "add-to-claude", "help", "stdio", "ask", "no-ask", "check", "set",
     "sync", "off", "verbose", "allow-clear", "clear", "allow-command-clear", "no-scrub-env", "no-shield-fs", "isolate-fs", "isolate-net", "no-isolate-fs", "no-isolate-net", "reveal",
-    "follow", "path", "delete-missing", "restore-missing", "local", "allow-commands", "shortcuts", "rewrite", "restore", "devices", "readers", "alerts",
+    "follow", "path", "delete-missing", "restore-missing", "local", "allow-commands", "shortcuts", "rewrite", "restore", "devices", "readers", "alerts", "verify",
 ];
 
 /// De-duplicates rules case-insensitively, keeping first-seen order.
@@ -248,6 +251,8 @@ fn run(argv: &[String]) -> CliResult<i32> {
         "edit" => edit(&mut c, &args),
         "rm" | "delete" | "remove" => remove(&mut c, &args),
         "mv" | "move" | "rename" => move_cmd(&mut c, &args),
+        "tag" => tag_cmd::tag_cmd(&mut c, &args, false),
+        "tags" => tag_cmd::tag_cmd(&mut c, &args, true),
         "run" => run_cmd(&mut c, &args),
         "apps" | "app" => apps_cmd::apps_cmd(&mut c, &args),
         "launch" => apps_cmd::launch_cmd(&mut c, &args),
@@ -1660,6 +1665,14 @@ fn shell_cmd(c: &mut Context, args: &Args) -> CliResult<i32> {
     if (require_fs && no_isolate_fs) || (require_net && no_isolate_net) {
         usage!("Pick one: --isolate-fs/--isolate-net require a protection, --no-isolate-fs/--no-isolate-net turn it off.");
     }
+    // macOS lets a process read the startup environment of your other (non-Apple) programs, its
+    // parent's included, and sandbox-exec can't stop it. So before anything else this shell starts
+    // itself again without the credentials the sandbox scrubs: the agent can't read them back from it.
+    #[cfg(target_os = "macos")]
+    if !no_scrub {
+        let names: Vec<String> = std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        reexec_without(&keylo_core::sandbox::scrub_list(names.iter().map(String::as_str), &keep_env));
+    }
     let mut rest = args.rest.clone();
     let user_hosts = allow_host.clone(); // what --save-profile keeps (not the agent's own API host)
 
@@ -1736,18 +1749,29 @@ fn shell_cmd(c: &mut Context, args: &Args) -> CliResult<i32> {
     // keylo_core::sandbox_landlock): files always, the network from Landlock ABI 4 (Linux 6.7).
     let landlock_abi = landlock_engine_abi();
     let kernel = kernel_sandbox_available();
-    let kernel_fs = kernel || landlock_abi.is_some();
-    let kernel_net_ok = kernel || landlock_abi.is_some_and(keylo_core::sandbox_landlock::can_limit_network);
+    // Windows: the AppContainer sandbox, opt-in with --isolate-fs. Not the default there, because the
+    // common agents can't run inside one yet (see keylo_core::sandbox_appcontainer::compatibility).
+    let win_ac = cfg!(windows) && require_fs;
+    let kernel_fs = kernel || landlock_abi.is_some() || win_ac;
+    let kernel_net_ok = kernel || landlock_abi.is_some_and(keylo_core::sandbox_landlock::can_limit_network) || (win_ac && isolate_net);
     let mut not_enforced: Vec<String> = Vec::new();
     if isolate_fs && !kernel_fs && !require_fs {
         isolate_fs = false;
         not_enforced.push(if cfg!(windows) {
-            "file isolation (Windows has no kernel sandbox for it yet; run the agent in WSL2 for one)".to_string()
+            "file isolation and write protection (on Windows they're opt-in: --isolate-fs runs the command in an AppContainer, but Node.js and Bun agents such as Claude Code, Codex and Gemini CLI, PowerShell and Git Bash can't run inside one yet; run those agents in WSL2 for a sandbox)".to_string()
         } else if cfg!(target_os = "linux") {
             "file isolation (install bubblewrap: e.g. 'sudo apt install bubblewrap'; Landlock isn't enabled in this kernel either)".to_string()
         } else {
             "file isolation (no kernel sandbox found)".to_string()
         });
+    }
+    // Write protection (startup files, agent settings and hooks, git hooks and config, PATH folders,
+    // Keylo's own files) is on whenever a kernel sandbox can enforce it, whether or not your credential
+    // folders are hidden (--no-isolate-fs turns off only the hiding). Landlock grants by folder, so
+    // without file isolation it has nothing to enforce it with.
+    let protect_files = kernel || (landlock_abi.is_some() && isolate_fs) || win_ac;
+    if !protect_files && kernel_fs {
+        not_enforced.push("write protection for your startup files, agent settings and git hooks (with file isolation off, it needs bubblewrap)".to_string());
     }
     if isolate_net && !kernel_net_ok {
         not_enforced.push(match landlock_abi {
@@ -1801,6 +1825,23 @@ fn shell_cmd(c: &mut Context, args: &Args) -> CliResult<i32> {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| rest[0].clone());
+    // Windows: undo what a sandbox that didn't close left in your files' permissions.
+    #[cfg(windows)]
+    for line in win_sandbox::sweep_stale() {
+        info(&color::yellow(&format!("⚠ Keylo {line}.")));
+    }
+    // Windows AppContainer: refuse a program that can't do its job inside, before anything is set up.
+    let mut win_caveat: Option<&'static str> = None;
+    if win_ac {
+        use keylo_core::sandbox_appcontainer::{compatibility, Compat};
+        match compatibility(&rest[0]) {
+            Compat::Refuse(why) => usage!(
+                "'{program}' can't run in Keylo's Windows sandbox: {why}. Run it in WSL2 with 'keylo shell --isolate-fs' (a full sandbox), or here without --isolate-fs (your cloud logins shielded and credential variables removed, but no file or network boundary)."
+            ),
+            Compat::Caveat(why) => win_caveat = Some(why),
+            Compat::Works => {}
+        }
+    }
     // Minting a key writes config and is privileged — a fresh presence check: you authorize the box.
     // The prompt names what you're authorizing, since a profile may have chosen it.
     if preminted.is_none() {
@@ -1919,7 +1960,14 @@ fn shell_cmd(c: &mut Context, args: &Args) -> CliResult<i32> {
         Vec::new()
     } else {
         let names: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
-        keylo_core::sandbox::scrub_list(names.iter().map(String::as_str), &keep_env)
+        let mut list = keylo_core::sandbox::scrub_list(names.iter().map(String::as_str), &keep_env);
+        // Scrubbed already, by the restart without them (macOS): their names came along.
+        for n in std::env::var(CLEAN_ENV_MARKER).unwrap_or_default().split(',').filter(|n| !n.is_empty()) {
+            if !list.iter().any(|x| x == n) {
+                list.push(n.to_string());
+            }
+        }
+        list
     };
     if !scrub.is_empty() {
         info(&format!("Scrubbed {} ambient credential variable(s) from the sandbox: {}.", scrub.len(), scrub.join(", ")));
@@ -1930,6 +1978,7 @@ fn shell_cmd(c: &mut Context, args: &Args) -> CliResult<i32> {
     if std::env::var_os("KEYLO_SHELL_KEY").is_some() {
         env_remove.push("KEYLO_SHELL_KEY".to_string());
     }
+    env_remove.push(CLEAN_ENV_MARKER.to_string());
 
     // Credential-store shield: point the common credential-reading CLIs at an empty sandbox directory,
     // so they find no ambient logins (your real ~/.aws, ~/.config/gcloud… stay out of reach via the
@@ -1962,6 +2011,9 @@ fn shell_cmd(c: &mut Context, args: &Args) -> CliResult<i32> {
     // On Linux with Landlock (no bubblewrap) and ABI 4+, the loopback proxy's port: the only TCP port
     // the sandbox may connect to.
     let mut landlock_port: Option<u16> = None;
+    // On Windows with the AppContainer: its private temp folder, and the proxy's UNIX socket in it.
+    let win_tmp = std::env::temp_dir().join(format!("keylo-shell-tmp-{}", std::process::id()));
+    let mut win_net_sock: Option<String> = None;
     // For the events log: how the network is bounded ("off", "unbounded", "kernel", "proxy") and to what.
     let mut net_mode = "off";
     let mut net_hosts: Vec<String> = Vec::new();
@@ -1981,7 +2033,27 @@ fn shell_cmd(c: &mut Context, args: &Args) -> CliResult<i32> {
         }
         let allowed = if rules.is_empty() { "no hosts at all (add --allow-host HOST to open one)".to_string() } else { keylo_core::egress::describe(&rules) };
         let kernel_ok = cfg!(target_os = "linux") && keylo_core::links::process::which("bwrap").is_some();
-        if kernel_ok {
+        if win_ac {
+            // Kernel-enforced (Windows AppContainer): the container has no network capability, so the
+            // kernel refuses every connection out. The proxy listens on a UNIX socket in the sandbox's
+            // temp folder, the one thing outside it can reach; `keylo __net-bridge` inside presents it
+            // as a loopback proxy.
+            let _ = std::fs::create_dir_all(&win_tmp);
+            let sock = win_tmp.join("egress.sock");
+            match start_unix_proxy(rules.clone(), sock.clone()) {
+                Ok(p) => {
+                    // The in-container forwarder puts the run's token in the proxy address it gives the program.
+                    proxy_env.push((proxy::TOKEN_VAR.to_string(), p.token().to_string()));
+                    _proxy = Some(p);
+                    win_net_sock = Some(sock.to_string_lossy().into_owned());
+                    info(&format!(
+                        "Network isolation on (kernel-enforced via the Windows AppContainer): the sandbox has no network but a proxy limited to {} — a raw socket to anywhere else is refused.",
+                        allowed
+                    ));
+                }
+                Err(e) => usage!("Couldn't start the egress proxy: {e}."),
+            }
+        } else if kernel_ok {
             // Kernel-enforced: proxy on a UNIX socket bound into the (otherwise network-less)
             // sandbox; an in-netns forwarder presents it as a loopback proxy. Nothing else has
             // a route out — the kernel enforces the allowlist, not the child's cooperation.
@@ -1990,6 +2062,8 @@ fn shell_cmd(c: &mut Context, args: &Args) -> CliResult<i32> {
             let sock = dir.join("egress.sock");
             match start_unix_proxy(rules.clone(), sock.clone()) {
                 Ok(p) => {
+                    // The in-sandbox forwarder puts the run's token in the proxy address it gives the agent.
+                    proxy_env.push((proxy::TOKEN_VAR.to_string(), p.token().to_string()));
                     _proxy = Some(p);
                     kernel_net = Some((sock.to_string_lossy().into_owned(), "127.0.0.1:3128".to_string()));
                     net_shim_dir = Some(dir);
@@ -2007,13 +2081,15 @@ fn shell_cmd(c: &mut Context, args: &Args) -> CliResult<i32> {
             let mac_kernel = cfg!(target_os = "macos") && keylo_core::links::process::which("sandbox-exec").is_some();
             match proxy::EgressProxy::start(rules.clone()) {
                 Ok(p) => {
-                    let ep = format!("http://{}", p.endpoint());
+                    let ep = p.proxy_url();
                     for v in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
                         proxy_env.push((v.to_string(), ep.clone()));
                     }
                     for v in ["NO_PROXY", "no_proxy"] {
                         proxy_env.push((v.to_string(), "localhost,127.0.0.1,::1".to_string()));
                     }
+                    // Node's own fetch and http use the proxy only when asked (Node 22.21+, 24.5+).
+                    proxy_env.push(("NODE_USE_ENV_PROXY".to_string(), "1".to_string()));
                     let port = p.endpoint().rsplit(':').next().and_then(|s| s.parse::<u16>().ok());
                     let landlock_net = landlock_abi.and_then(|abi| keylo_core::sandbox_landlock::connect_port(abi, true, port));
                     if landlock_net.is_some() {
@@ -2047,16 +2123,77 @@ fn shell_cmd(c: &mut Context, args: &Args) -> CliResult<i32> {
     // backend, --isolate-fs is a clear error, not a no-op.
     let mut pre_exec: Option<runner::PreExec> = None;
     let mut private_tmp: Option<std::path::PathBuf> = None;
-    if let Some(abi) = landlock_abi.filter(|_| isolate_fs || landlock_port.is_some()) {
+    // What write protection covers, worked out once from absolute, resolved paths (never from where
+    // the child later `cd`s). Also what the integrity sweep checks afterwards.
+    let guard = if protect_files { write_guard(&shares, &original_command[0]) } else { None };
+    // Paths the backend can't hold read-only while the agent runs, checked and undone at the end.
+    let mut sweep_paths: Vec<String> = Vec::new();
+    #[cfg(windows)]
+    let mut win_box: Option<win_sandbox::Sandbox> = None;
+    #[cfg(windows)]
+    if win_ac {
+        let Some(program_path) = runner::resolve(&command[0]) else { usage!("'{}' wasn't found on PATH.", command[0]) };
+        let protect = guard.as_ref().map(|g| g.protect.clone()).unwrap_or_default();
+        let read_files: Vec<String> = if wrote_cfg { vec![cfg_str.clone()] } else { Vec::new() };
+        let rw_dirs: Vec<String> = if cred_env.is_empty() { Vec::new() } else { vec![shield_dir.to_string_lossy().into_owned()] };
+        let plan = win_sandbox::Plan { program: &program_path, shares: &shares, tmp: &win_tmp, lock: &lock, protect: &protect, read_files: &read_files, rw_dirs: &rw_dirs, path: &std::env::var("PATH").unwrap_or_default() };
+        let started = std::time::Instant::now();
+        match win_sandbox::Sandbox::prepare(&plan) {
+            Ok(sb) => {
+                private_tmp = Some(win_tmp.clone());
+                sweep_paths = sb.policy.sweep.clone();
+                info("Filesystem isolation on (Windows AppContainer): the command may write only its working folder, its own settings and a private temp folder; the rest of your home folder, credential folders included, can't be opened. --share PATH opens another path.");
+                if started.elapsed() > std::time::Duration::from_secs(3) {
+                    info(&format!("(Setting the sandbox's file permissions took {:.0} s: Windows applies them to every file in the working folder.)", started.elapsed().as_secs_f64()));
+                }
+                for s in &sb.policy.skipped {
+                    info(&color::yellow(&format!("⚠ {s}.")));
+                }
+                if !sb.not_granted.is_empty() {
+                    info(&color::yellow(&format!(
+                        "⚠ Couldn't open {} to the sandbox (they belong to an administrator), so programs there won't run inside: {}.",
+                        if sb.not_granted.len() == 1 { "this folder" } else { "these folders" },
+                        sb.not_granted.join(", ")
+                    )));
+                }
+                if let Some(why) = win_caveat {
+                    info(&color::yellow(&format!("⚠ {why}. Run Node.js agents in WSL2 for a sandbox that works with them.")));
+                }
+                // Run the program by its full path (the container can't search PATH folders it
+                // can't read); behind the network bridge when the network is isolated.
+                let mut argv = vec![program_path.to_string_lossy().into_owned()];
+                argv.extend(command[1..].iter().cloned());
+                if let Some(sock) = &win_net_sock {
+                    let mut wrapped = vec![self_path(), "__net-bridge".to_string(), "127.0.0.1:0".to_string(), sock.clone(), "--".to_string()];
+                    wrapped.extend(argv);
+                    argv = wrapped;
+                }
+                command = argv;
+                win_box = Some(sb);
+            }
+            Err(why) => usage!("{why}"),
+        }
+    }
+    if win_ac {
+        // Handled above (Windows).
+    } else if let Some(abi) = landlock_abi.filter(|_| isolate_fs || landlock_port.is_some()) {
         let tmp = std::env::temp_dir().join(format!("keylo-shell-tmp-{}", std::process::id()));
         let extra_read: Vec<String> = if wrote_cfg { vec![cfg_str.clone()] } else { Vec::new() };
         let extra_rw: Vec<String> = if cred_env.is_empty() { Vec::new() } else { vec![shield_dir.to_string_lossy().into_owned()] };
         match landlock_isolation(abi, &command, &shares, isolate_fs, landlock_port, &lock, &tmp, &extra_read, &extra_rw) {
-            Ok((hook, skipped)) => {
+            Ok((hook, skipped, writable)) => {
                 pre_exec = Some(hook);
                 if isolate_fs {
                     private_tmp = Some(tmp);
                     info("Filesystem isolation on (Landlock; bubblewrap isn't installed): the command may write only its working folder, its own settings and a private temp folder; the rest of your home folder, credential directories included, is off limits (access is refused). --share PATH opens another path.");
+                    // Landlock grants whole folders: protected settings, hooks and git config inside
+                    // the working folder or the agent's state folder are checked and undone afterwards.
+                    if let Some(g) = &guard {
+                        sweep_paths = keylo_core::sandbox_sweep::inside_writable(&g.protect, &writable, &keylo_core::sandbox::probe_path);
+                    }
+                    if ["/var/run/docker.sock", "/run/docker.sock"].iter().any(|s| std::path::Path::new(s).exists()) {
+                        info(&color::yellow("⚠ Landlock can't stop a connection to Docker's socket, and a container can reach your files and the network. Install bubblewrap for a sandbox that hides it."));
+                    }
                 }
                 for s in skipped {
                     info(&color::yellow(&format!("⚠ {s}.")));
@@ -2065,17 +2202,34 @@ fn shell_cmd(c: &mut Context, args: &Args) -> CliResult<i32> {
             Err(why) if require_fs => usage!("{why}"),
             Err(why) => info(&color::yellow(&format!("⚠ Not enforced on this machine: Landlock isolation ({why})."))),
         }
-    } else if isolate_fs || kernel_net.is_some() || mac_net_port.is_some() {
-        match apply_isolation(&command, &shares, isolate_fs, kernel_net.as_ref(), mac_net_port, &lock) {
+    } else if isolate_fs || kernel_net.is_some() || mac_net_port.is_some() || guard.is_some() {
+        match apply_isolation(&command, &shares, isolate_fs, kernel_net.as_ref(), mac_net_port, &lock, guard.as_ref()) {
             Ok(wrapped) => {
                 command = wrapped;
                 if isolate_fs {
                     info("Filesystem isolation on: the command runs under a kernel sandbox with your credential directories hidden.");
                 }
+                // bubblewrap mounts over what exists: a missing startup file and a symlinked dotfile's
+                // link are checked and undone afterwards. (sandbox-exec denies both outright.)
+                if cfg!(target_os = "linux") {
+                    if let Some(g) = &guard {
+                        let home = std::env::var("HOME").unwrap_or_default();
+                        sweep_paths = keylo_core::sandbox_sweep::unmountable(&g.protect, &home, &keylo_core::sandbox::probe_path);
+                    }
+                }
             }
             Err(why) => usage!("{why}"),
         }
     }
+    if guard.is_some() && !command.is_empty() {
+        info("Write protection on: your startup files, agent settings and hooks, git hooks and config, PATH folders and Keylo's own files are read-only inside (--share PATH lets the sandbox write one).");
+    }
+    let sweep_before = keylo_core::sandbox_sweep::snapshot(&sweep_paths);
+    // Claude Code saves its state in ~/.claude.json, so it stays writable for it; the fields there that
+    // grant something (MCP servers, allowed tools, trust) are put back afterwards.
+    let claude_json = claude_json_watch(&original_command[0], &shares);
+    // Keylo's own process: not readable or traceable by a same-user process (Linux).
+    keylo_core::sandbox::harden_process();
 
     // Run the child sealed (KEYLO_NO_AMBIENT + sandbox key) with its key, then revoke the ephemeral key
     // no matter how the child exited.
@@ -2086,6 +2240,10 @@ fn shell_cmd(c: &mut Context, args: &Args) -> CliResult<i32> {
     let tmp_str = private_tmp.as_ref().map(|p| p.to_string_lossy().into_owned());
     if let Some(t) = &tmp_str {
         env.push(("TMPDIR", t.as_str()));
+        if cfg!(windows) {
+            env.push(("TEMP", t.as_str()));
+            env.push(("TMP", t.as_str()));
+        }
     }
     for (k, v) in &cred_env {
         env.push((k.as_str(), v.as_str()));
@@ -2096,7 +2254,7 @@ fn shell_cmd(c: &mut Context, args: &Args) -> CliResult<i32> {
     // The events log (for the app's Sandboxes view): what this sandbox is, then each refused
     // connection as it happens, then how it ended. Secret uses are in the audit log, by key id.
     if events.is_on() {
-        let (hidden, read_only) = isolation_summary(&shares, isolate_fs);
+        let (hidden, read_only) = isolation_summary(&shares, isolate_fs, guard.as_ref());
         events.emit(serde_json::json!({
             "event": "start",
             "pid": std::process::id(),
@@ -2108,7 +2266,7 @@ fn shell_cmd(c: &mut Context, args: &Args) -> CliResult<i32> {
             "categories": cats,
             "all": all,
             "isolateFs": isolate_fs,
-            "fsEngine": if !isolate_fs { None } else if landlock_abi.is_some() { Some("landlock") } else if kernel { Some(if cfg!(target_os = "macos") { "sandbox-exec" } else { "bubblewrap" }) } else { None },
+            "fsEngine": if !isolate_fs { None } else if win_ac { Some("appcontainer") } else if landlock_abi.is_some() { Some("landlock") } else if kernel { Some(if cfg!(target_os = "macos") { "sandbox-exec" } else { "bubblewrap" }) } else { None },
             "net": net_mode,
             "hosts": net_hosts,
             "scrubbed": scrub,
@@ -2121,8 +2279,52 @@ fn shell_cmd(c: &mut Context, args: &Args) -> CliResult<i32> {
             p.on_deny(Box::new(move |host| ev.emit(serde_json::json!({ "event": "blocked", "host": host }))));
         }
     }
+    #[cfg(windows)]
+    let result = match &win_box {
+        Some(sb) => {
+            // The container gets this environment, with the scrubbed variables removed and Keylo's added.
+            let mut full: Vec<(String, String)> = std::env::vars().filter(|(k, _)| !env_remove.iter().any(|r| r.eq_ignore_ascii_case(k))).collect();
+            for (k, v) in &env {
+                full.retain(|(x, _)| !x.eq_ignore_ascii_case(k));
+                full.push((k.to_string(), v.to_string()));
+            }
+            runner::ignore_ctrl_c();
+            let cwd = std::env::current_dir().unwrap_or_default();
+            sb.run(&command, &full, &cwd, !isolate_net).map_err(crate::args::CliError::Usage)
+        }
+        None => runner::run_with_env_pre(&command, &env, &env_remove, pre_exec),
+    };
+    #[cfg(not(windows))]
     let result = runner::run_with_env_pre(&command, &env, &env_remove, pre_exec);
     events.emit(serde_json::json!({ "event": "end", "code": result.as_ref().ok().copied() }));
+    // The integrity sweep: undo what the backend couldn't block while the sandbox ran.
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let quarantine = paths::data_dir().join("quarantine").join(&stamp);
+    let mut undone: Vec<String> = keylo_core::sandbox_sweep::sweep(&sweep_before, &quarantine, &stamp)
+        .into_iter()
+        .map(|f| format!("{} ({}): {}", f.path, f.change, f.action))
+        .collect();
+    if let Some((path, before)) = &claude_json {
+        if let Some(line) = claude_json_restore(path, before, &quarantine) {
+            undone.push(line);
+        }
+    }
+    if !undone.is_empty() {
+        info(&color::red(&format!("⚠ The sandbox changed {} protected path(s); Keylo undid it:", undone.len())));
+        for u in &undone {
+            info(&color::red(&format!("  {u}")));
+        }
+        info("If you meant the change, apply it outside the sandbox, or start the sandbox with --share PATH.");
+        let _ = access::audit(&format!("sandbox changed protected paths, undone: {}", undone.join("; ")), &coverage.secrets, Some(&coverage), &coverage.name);
+    }
+    #[cfg(windows)]
+    if let Some(mut sb) = win_box.take() {
+        let failed = sb.close();
+        if !failed.is_empty() {
+            info(&color::red(&format!("⚠ Couldn't remove all the sandbox's file permissions (the next 'keylo shell' tries again): {}", failed.join("; "))));
+            let _ = access::audit(&format!("sandbox file permissions not removed: {}", failed.join("; ")), &coverage.secrets, Some(&coverage), &coverage.name);
+        }
+    }
     if let Some(p) = &_proxy {
         let n = p.denied_count();
         if n > 0 {
@@ -2177,12 +2379,9 @@ impl ShellEvents {
     }
 }
 
-/// For the events log: the credential folders `--isolate-fs` hides, and the paths it makes read-only,
-/// written with `~` for the home folder.
-fn isolation_summary(shares: &[String], isolate_fs: bool) -> (Vec<String>, Vec<String>) {
-    if !isolate_fs {
-        return (Vec::new(), Vec::new());
-    }
+/// For the events log: the credential folders file isolation hides, and the paths write protection
+/// makes read-only, written with `~` for the home folder.
+fn isolation_summary(shares: &[String], isolate_fs: bool, guard: Option<&keylo_core::sandbox::WriteGuard>) -> (Vec<String>, Vec<String>) {
     let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
     let tilde = |p: &str| -> String {
         match p.strip_prefix(&home) {
@@ -2190,28 +2389,30 @@ fn isolation_summary(shares: &[String], isolate_fs: bool) -> (Vec<String>, Vec<S
             _ => p.to_string(),
         }
     };
-    let hidden = keylo_core::sandbox::SECRET_HOME_DIRS
-        .iter()
-        .filter(|d| !shares.iter().any(|s| s.trim_end_matches('/').ends_with(*d)))
-        .map(|d| format!("~/{d}"))
-        .collect();
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let read_only = write_protection(&home, shares, true).1.iter().map(|p| tilde(p)).collect();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let read_only = {
-        let _ = tilde;
+    let hidden = if isolate_fs {
+        keylo_core::sandbox::SECRET_HOME_DIRS
+            .iter()
+            .filter(|d| !shares.iter().any(|s| s.trim_end_matches('/').ends_with(*d)))
+            .map(|d| format!("~/{d}"))
+            .collect()
+    } else {
         Vec::new()
+    };
+    let read_only = match guard {
+        Some(g) => g.data_dir.iter().chain(g.protect.iter()).filter(|p| keylo_core::sandbox::probe_path(p).is_some()).map(|p| tilde(p)).collect(),
+        None => Vec::new(),
     };
     (hidden, read_only)
 }
 
 /// Starts the egress proxy on a UNIX socket (Linux kernel-enforced path). Cfg-dispatched so the call
 /// type-checks on Windows, where the branch is unreachable (it's gated on `target_os = "linux"`).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn start_unix_proxy(rules: Vec<String>, sock: std::path::PathBuf) -> std::io::Result<proxy::EgressProxy> {
     proxy::EgressProxy::start_unix(rules, sock)
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
+#[allow(dead_code)]
 fn start_unix_proxy(_rules: Vec<String>, _sock: std::path::PathBuf) -> std::io::Result<proxy::EgressProxy> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "UNIX-socket proxy is Linux-only"))
 }
@@ -2237,7 +2438,8 @@ fn net_bridge_cmd(args: &Args) -> CliResult<i32> {
     std::thread::spawn(move || {
         let _ = proxy::serve_bridge(listener, &sock_c);
     });
-    let ep = format!("http://{listen}");
+    let token = std::env::var(proxy::TOKEN_VAR).unwrap_or_default();
+    let ep = keylo_core::egress::proxy_url(&listen, &token);
     let mut env: Vec<(&str, &str)> = Vec::new();
     for v in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
         env.push((v, ep.as_str()));
@@ -2245,12 +2447,43 @@ fn net_bridge_cmd(args: &Args) -> CliResult<i32> {
     for v in ["NO_PROXY", "no_proxy"] {
         env.push((v, "localhost,127.0.0.1,::1"));
     }
-    runner::run_with_env_pre(&args.rest, &env, &[], None)
+    env.push(("NODE_USE_ENV_PROXY", "1"));
+    runner::run_with_env_pre(&args.rest, &env, &[proxy::TOKEN_VAR.to_string()], None)
 }
 
-#[cfg(not(unix))]
+/// Internal `keylo __net-bridge <127.0.0.1:PORT> <unix-socket> -- <cmd…>` on Windows: runs inside the
+/// AppContainer, which has no network. It listens on loopback inside the container (port 0 picks a
+/// free one), forwards each connection to the egress proxy's UNIX socket, points the child at it via
+/// `HTTP(S)_PROXY`, and runs the command.
+#[cfg(windows)]
+fn net_bridge_cmd(args: &Args) -> CliResult<i32> {
+    let listen = args.optional_positional(0).unwrap_or_else(|| "127.0.0.1:0".to_string());
+    let Some(sock) = args.optional_positional(1) else {
+        usage!("__net-bridge needs <listen-addr> <unix-socket> -- <command>.");
+    };
+    if args.rest.is_empty() {
+        usage!("__net-bridge needs a command after '--'.");
+    }
+    let listener = std::net::TcpListener::bind(&listen).map_err(|e| crate::args::CliError::Usage(format!("Sandbox network bridge couldn't bind {listen}: {e}.")))?;
+    let addr = listener.local_addr().map_err(|e| crate::args::CliError::Usage(format!("Sandbox network bridge: {e}.")))?;
+    std::thread::spawn(move || {
+        let _ = proxy::serve_bridge(listener, &sock);
+    });
+    let token = std::env::var(proxy::TOKEN_VAR).unwrap_or_default();
+    let ep = keylo_core::egress::proxy_url(&addr.to_string(), &token);
+    let mut env: Vec<(&str, &str)> = Vec::new();
+    for v in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+        env.push((v, ep.as_str()));
+    }
+    for v in ["NO_PROXY", "no_proxy"] {
+        env.push((v, "localhost,127.0.0.1,::1"));
+    }
+    runner::run_with_env_pre(&args.rest, &env, &[proxy::TOKEN_VAR.to_string()], None)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn net_bridge_cmd(_args: &Args) -> CliResult<i32> {
-    usage!("__net-bridge is an internal Linux-only sandbox helper.");
+    usage!("__net-bridge is an internal sandbox helper.");
 }
 
 /// Whether this machine has the kernel sandbox `keylo shell` uses (bubblewrap on Linux, sandbox-exec on
@@ -2291,7 +2524,7 @@ fn landlock_isolation(
     tmp: &std::path::Path,
     read_files: &[String],
     rw_dirs: &[String],
-) -> Result<(runner::PreExec, Vec<String>), String> {
+) -> Result<(runner::PreExec, Vec<String>, Vec<String>), String> {
     use keylo_core::sandbox_landlock as ll;
     let mut policy = ll::Policy::default();
     if isolate_fs {
@@ -2334,7 +2567,9 @@ fn landlock_isolation(
     policy.connect_port = connect_port;
     let prepared = ll::sys::prepare(&policy, abi)?;
     let skipped = policy.skipped.clone();
-    Ok((Box::new(move || prepared.restrict_self()), skipped))
+    // The folders granted read-write as a whole (for the integrity sweep).
+    let writable = policy.grants.iter().filter(|g| policy.restrict_fs && g.access == ll::Access::ReadWrite).map(|g| g.path.clone()).collect();
+    Ok((Box::new(move || prepared.restrict_self()), skipped, writable))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2349,7 +2584,7 @@ fn landlock_isolation(
     _tmp: &std::path::Path,
     _read_files: &[String],
     _rw_dirs: &[String],
-) -> Result<(runner::PreExec, Vec<String>), String> {
+) -> Result<(runner::PreExec, Vec<String>, Vec<String>), String> {
     Err("Landlock is Linux-only.".to_string())
 }
 
@@ -2389,9 +2624,10 @@ fn sandbox_egress_union(c: &mut Context, coverage: &AccessKey, allow_host: &[Str
     (rules, unlisted)
 }
 
-/// Wraps `command` under this platform's **kernel sandbox** for `--isolate-fs` (hide credential dirs)
-/// and/or the Linux kernel-net path (`net` = the proxy UNIX socket + in-netns bridge address). Returns
-/// the wrapped argv, or explains why it can't — never a silent no-op. `shares` un-hide a path.
+/// Wraps `command` under this platform's **kernel sandbox**: file isolation (hide credential dirs),
+/// write protection (`guard`), and/or the Linux kernel-net path (`net` = the proxy UNIX socket +
+/// in-netns bridge address). Returns the wrapped argv, or explains why it can't — never a silent
+/// no-op. `shares` un-hide a path.
 #[cfg(target_os = "linux")]
 fn apply_isolation(
     command: &[String],
@@ -2400,6 +2636,7 @@ fn apply_isolation(
     net: Option<&(String, String)>,
     _proxy_port: Option<u16>,
     lock: &keylo_core::sandbox_lock::Registration,
+    guard: Option<&keylo_core::sandbox::WriteGuard>,
 ) -> Result<Vec<String>, String> {
     let bwrap = keylo_core::links::process::which("bwrap").ok_or_else(|| {
         "Isolation needs 'bwrap' (bubblewrap) on PATH — install it (e.g. 'apt install bubblewrap'), or drop --isolate-fs/--isolate-net.".to_string()
@@ -2415,35 +2652,224 @@ fn apply_isolation(
         }
         None => (command.to_vec(), None),
     };
-    let (data_dir, mut protect) = write_protection(&home, shares, isolate_fs);
+    let mut guard = guard.cloned().unwrap_or_else(|| keylo_core::sandbox::WriteGuard { data_dir: Some(keylo_core::paths::data_dir().to_string_lossy().into_owned()), ..Default::default() });
     // The sandbox key lock: its records read-only, and this sandbox's own probe masked.
-    protect.push(lock.dir().to_string_lossy().into_owned());
-    Ok(keylo_core::sandbox::bwrap_command_masked(
+    guard.protect.push(lock.dir().to_string_lossy().into_owned());
+    Ok(keylo_core::sandbox::bwrap_command_guarded(
         &bwrap.to_string_lossy(),
         &home,
         &inner,
         shares,
-        isolate_fs,     // hide_secrets
-        net.is_some(),  // unshare_net
+        isolate_fs,    // hide_secrets
+        net.is_some(), // unshare_net
         bind_socket,
         &keylo_core::sandbox::probe_path,
-        Some(&data_dir),
-        &protect,
+        &guard,
         &[lock.probe_path().to_string_lossy().into_owned()],
     ))
 }
 
-/// Keylo's data folder and, for `--isolate-fs`, the paths to make read-only inside the sandbox
-/// (Keylo's policy files, shell startup files and other persistence spots, the repository's hooks).
+/// Keylo's binaries: this program at the path it was started from and resolved, its siblings
+/// (`keylo`, `keylow`) and, for an AppImage, the image itself.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn write_protection(home: &str, shares: &[String], isolate_fs: bool) -> (String, Vec<String>) {
-    let data_dir = keylo_core::paths::data_dir().to_string_lossy().into_owned();
-    if !isolate_fs {
-        return (data_dir, Vec::new());
+fn keylo_binaries() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        out.push(exe.to_string_lossy().into_owned());
+        if let Some(dir) = exe.parent() {
+            for name in ["keylo", "keylow"] {
+                let p = dir.join(name);
+                if p.exists() {
+                    out.push(p.to_string_lossy().into_owned());
+                }
+            }
+        }
     }
-    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let protect = keylo_core::sandbox::protected_paths(home, &data_dir, &cwd, shares, &keylo_core::sandbox::probe_path);
-    (data_dir, protect)
+    // The command as typed (a PATH link to the binary, e.g. /usr/local/bin/keylo).
+    if let Some(p) = std::env::args().next().filter(|a| a.contains('/')).or_else(|| keylo_core::links::process::which("keylo").map(|p| p.to_string_lossy().into_owned())) {
+        out.push(p);
+    }
+    if let Ok(img) = std::env::var("APPIMAGE") {
+        out.push(img);
+    }
+    out
+}
+
+/// What write protection covers for this sandbox ([`keylo_core::sandbox::protected_paths`]), the
+/// folders pinned above it, and Keylo's data folder (read-only but for the files the sandboxed
+/// `keylo` writes). Everything is computed from absolute, resolved paths before the child starts.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn write_guard(shares: &[String], program: &str) -> Option<keylo_core::sandbox::WriteGuard> {
+    use keylo_core::sandbox as sb;
+    let home = std::env::var("HOME").ok()?;
+    let home_real = sb::probe_path(&home).map(|(r, _)| r).unwrap_or_else(|| home.clone());
+    let data_dir = keylo_core::paths::data_dir();
+    let _ = std::fs::create_dir_all(&data_dir);
+    keylo_core::sandbox_landlock::prepare_data_dir(&data_dir);
+    let data_s = data_dir.to_string_lossy().into_owned();
+    let cwd = std::env::current_dir().ok().and_then(|p| std::fs::canonicalize(p).ok()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| home_real.clone());
+    let path_dirs: Vec<String> = std::env::var("PATH").unwrap_or_default().split(':').filter(|d| !d.is_empty()).map(str::to_string).collect();
+    let mut binaries = keylo_binaries();
+    if cfg!(target_os = "linux") {
+        if let Some(b) = keylo_core::links::process::which("bwrap") {
+            binaries.push(b.to_string_lossy().into_owned());
+        }
+    }
+    let program_path = runner::resolve(program).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| program.to_string());
+    let repos = sb::find_repos(&home_real, &sb::list_dir, 4, 128);
+    let view = sb::FsView { probe: &sb::probe_path, read: &sb::read_small, list: &sb::list_dir };
+    let protect = sb::protected_paths(
+        &sb::ProtectInputs {
+            home: &home_real,
+            cwd: &cwd,
+            shares,
+            path_dirs: &path_dirs,
+            binaries: &binaries,
+            program: &program_path,
+            repos: &repos,
+            macos: cfg!(target_os = "macos"),
+        },
+        &view,
+    );
+    let mut pin_targets = protect.clone();
+    pin_targets.push(data_s.clone());
+    let pins = sb::ancestor_pins(&home, &pin_targets, &sb::probe_path);
+    let ll = keylo_core::sandbox_landlock::WRITABLE_DATA_FILES.iter().chain(keylo_core::sandbox_landlock::WRITABLE_DATA_DIRS);
+    let data_writable = ll.map(|f| data_dir.join(f).to_string_lossy().into_owned()).collect();
+    Some(sb::WriteGuard { protect, pins, data_dir: Some(data_s), data_writable })
+}
+
+/// Windows: what write protection covers (the same planner as Linux and macOS, run on `/C:/…` forms
+/// of the paths, plus Windows' own startup spots: PowerShell profiles, the Startup folder, Windows
+/// Terminal's and the editors' settings), as Windows paths. Enforced by the AppContainer: everything
+/// outside the sandbox's writable folders is read-only (or unreadable) inside; what's inside one is
+/// held read-only, or, if missing, swept.
+#[cfg(windows)]
+fn write_guard(shares: &[String], program: &str) -> Option<keylo_core::sandbox::WriteGuard> {
+    use keylo_core::sandbox as sb;
+    use keylo_core::sandbox_appcontainer::{from_slash, normalize, to_slash, windows_protected};
+    let home = std::env::var("USERPROFILE").ok()?;
+    let probe = |p: &str| -> Option<(String, bool)> {
+        let w = from_slash(p);
+        let meta = std::fs::metadata(&w).ok()?;
+        let real = std::fs::canonicalize(&w).map(|r| r.to_string_lossy().into_owned()).unwrap_or(w);
+        Some((to_slash(&real), meta.is_dir()))
+    };
+    let read = |p: &str| sb::read_small(&from_slash(p));
+    let list = |p: &str| sb::list_dir(&from_slash(p));
+    let data_dir = keylo_core::paths::data_dir();
+    let _ = std::fs::create_dir_all(&data_dir);
+    keylo_core::sandbox_landlock::prepare_data_dir(&data_dir);
+    let cwd = std::env::current_dir().ok().and_then(|p| std::fs::canonicalize(p).ok()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| home.clone());
+    let path_dirs: Vec<String> = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(';')
+        .map(|d| d.trim().trim_matches('"'))
+        .filter(|d| d.len() > 2 && d.as_bytes()[1] == b':')
+        .map(to_slash)
+        .collect();
+    let mut binaries: Vec<String> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        binaries.push(to_slash(&exe.to_string_lossy()));
+        if let Some(dir) = exe.parent() {
+            for name in ["keylo.exe", "keylow.exe"] {
+                let p = dir.join(name);
+                if p.exists() {
+                    binaries.push(to_slash(&p.to_string_lossy()));
+                }
+            }
+        }
+    }
+    let program_path = runner::resolve(program).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| program.to_string());
+    let home_s = to_slash(&home);
+    let repos = sb::find_repos(&home_s, &list, 4, 128);
+    let shares_s: Vec<String> = shares.iter().map(|s| to_slash(&keylo_core::sandbox_appcontainer::share_path(&home, s))).collect();
+    let view = sb::FsView { probe: &probe, read: &read, list: &list };
+    let mut protect: Vec<String> = sb::protected_paths(
+        &sb::ProtectInputs {
+            home: &home_s,
+            cwd: &to_slash(&cwd),
+            shares: &shares_s,
+            path_dirs: &path_dirs,
+            binaries: &binaries,
+            program: &program_path,
+            repos: &repos,
+            macos: false,
+        },
+        &view,
+    )
+    .into_iter()
+    .map(|p| from_slash(&p))
+    .filter(|p| p.len() > 3)
+    .collect();
+    for p in windows_protected(&home) {
+        let shared = shares.iter().any(|s| keylo_core::sandbox_appcontainer::covers(&keylo_core::sandbox_appcontainer::share_path(&home, s), &p));
+        if !shared && !protect.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+            protect.push(p);
+        }
+    }
+    let data_s = normalize(&data_dir.to_string_lossy());
+    let ll = keylo_core::sandbox_landlock::WRITABLE_DATA_FILES.iter().chain(keylo_core::sandbox_landlock::WRITABLE_DATA_DIRS);
+    let data_writable = ll.map(|f| data_dir.join(f).to_string_lossy().into_owned()).collect();
+    Some(sb::WriteGuard { protect, pins: Vec::new(), data_dir: Some(data_s), data_writable })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn write_guard(_shares: &[String], _program: &str) -> Option<keylo_core::sandbox::WriteGuard> {
+    None
+}
+
+/// Set (to the scrubbed names) on the `keylo shell` that [`reexec_without`] started.
+const CLEAN_ENV_MARKER: &str = "KEYLO_SHELL_CLEAN_ENV";
+
+/// Starts this `keylo shell` again with the same arguments but without the `scrub` variables, so
+/// they're not in its startup environment, which other processes of yours can read on macOS. Returns
+/// only when there's nothing to do or the restart failed (the shell then goes on as it is).
+#[cfg(target_os = "macos")]
+fn reexec_without(scrub: &[String]) {
+    use std::os::unix::process::CommandExt;
+    if scrub.is_empty() || std::env::var_os(CLEAN_ENV_MARKER).is_some() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let keep: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+        std::env::vars_os().filter(|(k, _)| !scrub.iter().any(|s| std::ffi::OsStr::new(s) == k.as_os_str())).collect();
+    let err = std::process::Command::new(exe).args(std::env::args_os().skip(1)).env_clear().envs(keep).env(CLEAN_ENV_MARKER, scrub.join(",")).exec();
+    info(&color::yellow(&format!("⚠ Couldn't restart the shell without your credential variables ({err}); a program in the sandbox may read them from this one.")));
+}
+
+/// For Claude Code (and unless you shared it): `~/.claude.json` and its contents now, so the fields
+/// that grant something can be put back when the sandbox ends.
+fn claude_json_watch(program: &str, shares: &[String]) -> Option<(std::path::PathBuf, serde_json::Value)> {
+    if !keylo_core::sandbox::is_claude(program) {
+        return None;
+    }
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok()?;
+    let path = std::path::Path::new(&home).join(keylo_core::sandbox::CLAUDE_STATE_FILE);
+    let shown = path.to_string_lossy().into_owned();
+    if shares.iter().any(|s| keylo_core::sandbox::covers(&keylo_core::sandbox::share_path(&home, s), &keylo_core::sandbox::normalize(&shown))) {
+        return None;
+    }
+    let before = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    Some((path, before))
+}
+
+/// Puts back the security fields of `~/.claude.json` the sandbox changed (keeping a copy of its
+/// version in `quarantine`), and says what it did.
+fn claude_json_restore(path: &std::path::Path, before: &serde_json::Value, quarantine: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let after: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let (fixed, changed) = keylo_core::sandbox_sweep::claude_json_guard(before, &after)?;
+    let _ = std::fs::create_dir_all(quarantine);
+    let _ = std::fs::write(quarantine.join("claude.json"), &text);
+    let tmp = path.with_extension("json.keylo-tmp");
+    let ok = std::fs::write(&tmp, serde_json::to_string_pretty(&fixed).ok()?).is_ok() && std::fs::rename(&tmp, path).is_ok();
+    Some(format!(
+        "{} ({}): {}",
+        path.display(),
+        changed.join(", "),
+        if ok { format!("put back; the sandbox's version is in {}", quarantine.join("claude.json").display()) } else { "couldn't put it back: check it".to_string() }
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -2454,25 +2880,48 @@ fn apply_isolation(
     _net: Option<&(String, String)>,
     proxy_port: Option<u16>,
     lock: &keylo_core::sandbox_lock::Registration,
+    guard: Option<&keylo_core::sandbox::WriteGuard>,
 ) -> Result<Vec<String>, String> {
-    // macOS: one sandbox-exec profile carries both halves. --isolate-fs denies reading the credential
-    // dirs; kernel-net (`proxy_port`) denies every outbound connection but the loopback egress proxy.
-    // `_net` (Linux's UNIX-socket bridge) is always None here.
-    if !isolate_fs && proxy_port.is_none() {
+    use keylo_core::sandbox as sb;
+    // macOS: one sandbox-exec profile carries everything. File isolation denies reading the
+    // credential dirs; write protection denies writing the protected paths (and, by pattern, every
+    // repository's hooks and agent settings); kernel-net (`proxy_port`) denies every outbound
+    // connection but the loopback egress proxy. `_net` (Linux's UNIX-socket bridge) is always None here.
+    if !isolate_fs && proxy_port.is_none() && guard.is_none() {
         return Ok(command.to_vec());
     }
     if keylo_core::links::process::which("sandbox-exec").is_none() {
         return Err("Isolation needs 'sandbox-exec' (part of macOS); it wasn't found on PATH.".to_string());
     }
     let home = std::env::var("HOME").map_err(|_| "Can't isolate: HOME isn't set.".to_string())?;
-    let mut profile = keylo_core::sandbox::macos_sandbox_profile(&home, shares, isolate_fs, proxy_port, &keylo_core::sandbox::probe_path);
-    let (data_dir, mut protect) = write_protection(&home, shares, isolate_fs);
+    let mut profile = sb::macos_sandbox_profile(&home, shares, isolate_fs, proxy_port, &sb::probe_path);
+    let mut guard = guard.cloned().unwrap_or_default();
+    if guard.data_dir.is_none() {
+        guard.data_dir = Some(keylo_core::paths::data_dir().to_string_lossy().into_owned());
+    }
     // The sandbox key lock: its records read-only, and this sandbox's own probe unreadable.
-    protect.push(lock.dir().to_string_lossy().into_owned());
-    profile.push_str(&keylo_core::sandbox::macos_write_protection(isolate_fs.then_some(data_dir.as_str()), &protect, &keylo_core::sandbox::probe_path));
+    guard.protect.push(lock.dir().to_string_lossy().into_owned());
+    if !guard.protect.is_empty() {
+        // Every repository's hooks and agent settings, by pattern, except where an agent may clone
+        // (the working folder, which has explicit rules, and the temp folders) and what you shared.
+        let cwd = std::env::current_dir().ok().and_then(|p| std::fs::canonicalize(p).ok()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut exempt: Vec<String> = vec!["/private/tmp".to_string(), "/private/var/folders".to_string()];
+        if !cwd.is_empty() && !sb::covers(&cwd, &home) {
+            exempt.push(cwd);
+        }
+        for s in shares {
+            let p = sb::share_path(&home, s);
+            if let Some((real, _)) = sb::probe_path(&p) {
+                exempt.push(real);
+            }
+            exempt.push(p);
+        }
+        profile.push_str(&sb::macos_pattern_rules(&exempt));
+    }
+    profile.push_str(&sb::macos_write_protection(&guard, &sb::probe_path));
     let probe = lock.probe_path().to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
     profile.push_str(&format!("(deny file-read* (literal \"{probe}\"))\n"));
-    Ok(keylo_core::sandbox::sandbox_exec_command(&profile, command))
+    Ok(sb::sandbox_exec_command(&profile, command))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -2483,6 +2932,7 @@ fn apply_isolation(
     _net: Option<&(String, String)>,
     _proxy_port: Option<u16>,
     _lock: &keylo_core::sandbox_lock::Registration,
+    _guard: Option<&keylo_core::sandbox::WriteGuard>,
 ) -> Result<Vec<String>, String> {
     // Windows has no clean user-space per-process file-hiding: AppContainer is deny-by-default (it
     // breaks general agents and can't reach a loopback proxy without an admin loopback exemption), and
@@ -2791,7 +3241,11 @@ fn audit(c: &mut Context, args: &Args) -> CliResult<i32> {
     let secret = args.option("secret");
     let days = args.option("days");
     let limit = args.option("limit");
+    let verify = args.flag("verify");
     args.throw_on_unknown(Some(0))?;
+    if verify {
+        return log_cmd::verify(json);
+    }
     if readers {
         let days = match days {
             Some(n) => n.parse::<i64>().ok().filter(|d| (1..=366).contains(d)).ok_or_else(|| CliError::Usage(format!("--days needs a number from 1 to 366, not '{n}'.")))?,

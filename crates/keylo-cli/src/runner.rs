@@ -124,6 +124,9 @@ pub fn run_locked(launch: &LockedLaunch, env: &BTreeMap<String, String>, secrets
 }
 
 fn run_command(mut cmd: Command, env: &BTreeMap<String, String>, secrets: &[(String, String)]) -> CliResult<i32> {
+    for note in file_shaped_env(env) {
+        crate::terminal::info(&crate::color::yellow(&note));
+    }
     ignore_ctrl_c();
     let redactor = StreamRedactor::new(secrets);
     if redactor.is_empty() {
@@ -146,6 +149,20 @@ fn run_command(mut cmd: Command, env: &BTreeMap<String, String>, secrets: &[(Str
     let _ = out_h.join();
     let _ = err_h.join();
     Ok(status.code().unwrap_or(1))
+}
+
+/// A warning for each variable that holds a file's contents (a PEM key, a service-account JSON…):
+/// `--file VAR=NAME` hands it over as a private temporary file instead, out of the environment every
+/// process the command starts inherits.
+fn file_shaped_env(env: &BTreeMap<String, String>) -> Vec<String> {
+    env.iter()
+        .filter_map(|(var, value)| {
+            let kind = keylo_core::inference::file_shaped(value)?;
+            Some(format!(
+                "Note: {var} holds {kind}. Use --file {var}=NAME instead of --env: the command gets the path of a private temporary file, and the value stays out of the environment every program it starts inherits (which is what credential-stealing packages read)."
+            ))
+        })
+        .collect()
 }
 
 /// Copies `from` to `to` through `r`, flushing after every chunk so output streams live.
@@ -172,115 +189,10 @@ fn pump(mut from: impl std::io::Read, to: impl std::io::Write, mut r: StreamReda
     let _ = to.flush();
 }
 
-/// A byte-level streaming redactor: replaces each secret value with `[keylo:name]` in a stream that
-/// arrives in arbitrary chunks. A value split across chunks is still caught — the redactor holds back
-/// only the tail that is a prefix of some secret (so at most `longest - 1` bytes), and releases
-/// everything else immediately. Overlapping matches are merged and replaced as one span, so no
-/// fragment of either value survives. Same matching rules as `keylo_core::redactor::OutputRedactor`:
-/// each value and its trimmed form, longest first, values under `MIN_LENGTH` characters ignored. It
-/// works on raw bytes, so non-UTF-8 output is redacted too.
-#[derive(Clone)]
-pub struct StreamRedactor {
-    /// (value bytes, label), longest value first.
-    patterns: Vec<(Vec<u8>, Vec<u8>)>,
-    /// Bytes received but not yet released (a possible secret prefix).
-    pending: Vec<u8>,
-}
-
-enum At {
-    /// A secret of this length starts here.
-    Match(usize, usize),
-    /// No secret starts here.
-    No,
-    /// Can't tell until more bytes arrive.
-    Wait,
-}
-
-impl StreamRedactor {
-    pub fn new(secrets: &[(String, String)]) -> Self {
-        let mut patterns: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        for (name, value) in secrets {
-            for variant in [value.as_str(), value.trim()] {
-                if variant.chars().count() < keylo_core::redactor::MIN_LENGTH || patterns.iter().any(|(v, _)| v == variant.as_bytes()) {
-                    continue;
-                }
-                patterns.push((variant.as_bytes().to_vec(), format!("[keylo:{name}]").into_bytes()));
-            }
-        }
-        patterns.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        StreamRedactor { patterns, pending: Vec::new() }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.patterns.is_empty()
-    }
-
-    /// Adds `chunk` and returns what can safely be released now.
-    pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
-        self.pending.extend_from_slice(chunk);
-        self.drain(false)
-    }
-
-    /// End of stream: releases everything still held, redacted.
-    pub fn finish(&mut self) -> Vec<u8> {
-        self.drain(true)
-    }
-
-    fn at(&self, i: usize, eof: bool) -> At {
-        let rest = &self.pending[i..];
-        for (idx, (p, _)) in self.patterns.iter().enumerate() {
-            if rest.starts_with(p) {
-                return At::Match(idx, p.len());
-            }
-            // Longest first: a longer value that might still complete here takes precedence.
-            if !eof && rest.len() < p.len() && p.starts_with(rest) {
-                return At::Wait;
-            }
-        }
-        At::No
-    }
-
-    fn drain(&mut self, eof: bool) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.pending.len());
-        let mut i = 0;
-        'scan: while i < self.pending.len() {
-            match self.at(i, eof) {
-                At::No => {
-                    out.push(self.pending[i]);
-                    i += 1;
-                }
-                At::Wait => break,
-                At::Match(idx, len) => {
-                    // Extend through any value overlapping this one, so the merged span goes whole.
-                    let mut end = i + len;
-                    let mut j = i + 1;
-                    while j < end {
-                        match self.at(j, eof) {
-                            At::Match(_, l) => end = end.max(j + l),
-                            At::Wait => break 'scan,
-                            At::No => {}
-                        }
-                        j += 1;
-                    }
-                    out.extend_from_slice(&self.patterns[idx].1);
-                    i = end;
-                }
-            }
-        }
-        // Wipe the released bytes as they leave the buffer.
-        drop(zeroize::Zeroizing::new(self.pending.drain(..i).collect::<Vec<u8>>()));
-        out
-    }
-}
-
-impl Drop for StreamRedactor {
-    fn drop(&mut self) {
-        for (v, _) in self.patterns.iter_mut() {
-            zeroize::Zeroize::zeroize(v);
-        }
-        zeroize::Zeroize::zeroize(&mut self.pending);
-    }
-}
+/// The byte-level streaming redactor `keylo run` pipes output through (see
+/// keylo_core::redactor: each value, its trimmed form and its encodings; a value split across
+/// chunks is still caught).
+pub use keylo_core::redactor::StreamRedactor;
 
 /// Code run in the child between `fork` and `exec` (Unix): it must be async-signal-safe.
 pub type PreExec = Box<dyn FnMut() -> std::io::Result<()> + Send + Sync>;
@@ -338,6 +250,12 @@ pub fn build(exe: &Path, args: &[String]) -> Command {
     let mut cmd = Command::new(exe);
     cmd.args(args);
     cmd
+}
+
+/// One argument quoted for a `cmd.exe /s /c "…"` line (as [`build`] does for batch files).
+#[cfg(windows)]
+pub(crate) fn cmd_quote(arg: &str) -> String {
+    quote(arg)
 }
 
 #[cfg(windows)]
@@ -554,8 +472,31 @@ fn windows_dir() -> Option<String> {
 /// the shape of a planted copy (a folder put ahead of the real one), so it's refused rather than run.
 fn resolve_locked(command: &str) -> Result<PathBuf, String> {
     let path = std::env::var("PATH").unwrap_or_default();
-    let found = candidates(command, &path);
-    choose(command, &found, &is_system_dir)
+    choose(command, &considered(command, &path), &is_system_dir)
+}
+
+/// [`candidates`] for `command`, then (on Windows, when the name gives an executable extension, as in
+/// `aws.cmd`) the same program under its other extensions: the first is what runs, and the rest show
+/// whether it shadows a system copy. Without them, naming the extension would hide a planted
+/// `aws.cmd` ahead of the real `aws.exe` from [`choose`].
+fn considered(command: &str, path: &str) -> Vec<PathBuf> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut found = candidates(command, path);
+    #[cfg(windows)]
+    {
+        let p = Path::new(command);
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !found.is_empty() && matches!(ext.as_str(), "exe" | "com" | "cmd" | "bat") {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                for other in candidates(stem, path) {
+                    if !found.iter().any(|f| same_path(f, &other)) {
+                        found.push(other);
+                    }
+                }
+            }
+        }
+    }
+    found
 }
 
 fn choose(command: &str, found: &[PathBuf], system: &dyn Fn(&Path) -> bool) -> Result<PathBuf, String> {
@@ -637,7 +578,7 @@ pub fn moved_program(argv: &[String]) -> Option<(String, PathBuf, PathBuf)> {
 }
 
 /// Let Ctrl+C reach the child (which shares the console) without ending keylo first.
-fn ignore_ctrl_c() {
+pub(crate) fn ignore_ctrl_c() {
     #[cfg(windows)]
     unsafe {
         let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(None, true);
@@ -731,6 +672,16 @@ mod tests {
         assert_eq!(c.parent().unwrap(), files.dir);
         let fname = c.file_name().unwrap().to_string_lossy();
         assert!(!fname.contains('/') && !fname.contains('\\') && !fname.starts_with('.'), "unsafe name: {fname}");
+    }
+
+    #[test]
+    fn a_file_shaped_variable_gets_a_note() {
+        let mut env = BTreeMap::new();
+        env.insert("KEY".to_string(), "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n".to_string());
+        env.insert("TOKEN".to_string(), "ghp_abcdef0123456789".to_string());
+        let notes = file_shaped_env(&env);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("--file KEY=NAME") && !notes[0].contains("abc"), "{}", notes[0]);
     }
 
     #[test]
@@ -869,5 +820,39 @@ mod tests {
         assert!(is_system_dir(Path::new(&windows_dir().unwrap()).join("System32").as_path()));
         assert!(!is_system_dir(&base));
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// Bad-actor tests: a planted program taking over a command-limited secret's program.
+#[cfg(all(test, windows))]
+mod bad_actor {
+    use super::*;
+
+    // Attack: plant `aws.cmd` in a folder you can write that comes first on PATH, and name it with its
+    // extension (`aws.cmd s3 ls`), so only that exact name is looked up and the real `aws.exe` in a
+    // system folder further down isn't seen. Defense: the other extensions are considered too, and
+    // the planted copy is refused.
+    #[test]
+    fn naming_the_extension_does_not_hide_a_planted_copy() {
+        let root = std::env::temp_dir().join(format!("keylo-bad-actor-path-{}", uuid_like()));
+        let user = root.join("user-bin");
+        let system = root.join("system-bin");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&system).unwrap();
+        std::fs::write(user.join("aws.cmd"), "@echo planted").unwrap();
+        std::fs::write(system.join("aws.exe"), "MZ").unwrap();
+        let path = std::env::join_paths([&user, &system]).unwrap().to_string_lossy().into_owned();
+        let is_system = |d: &Path| same_path(d, &system);
+        for name in ["aws", "aws.cmd", "AWS.CMD"] {
+            let found = considered(name, &path);
+            let chosen = choose(name, &found, &is_system);
+            // Plain `aws` picks the real program first; any name that would run the planted one is refused.
+            match chosen {
+                Ok(p) => assert!(same_path(&p, &system.join("aws.exe")), "{name}: ran {}", p.display()),
+                Err(why) => assert!(why.contains("planted"), "{name}: {why}"),
+            }
+        }
+        assert!(choose("aws.cmd", &considered("aws.cmd", &path), &is_system).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
