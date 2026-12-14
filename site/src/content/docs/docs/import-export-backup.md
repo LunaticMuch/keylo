@@ -28,7 +28,8 @@ straight to and from another password manager on the same phone: see
 | Apple Passwords | the Passwords app's File menu, export |
 
 - Keylo recognizes the format from what's in the file. Any CSV with a password column works.
-- Each row becomes a login, or a secure note. Folders, groups and tags become folders, with their
+- Each row becomes a login, or a secure note. A row with only notes is a note. A row with a
+  website or username but no password is a login you can add the password to later. Folders, groups and tags become folders, with their
   subfolders: a 1Password tag or Bitwarden folder like `Work/Cloud` becomes that folder path.
 - **If you choose a folder for the import, everything goes inside it.** The export's own folders, and
   a `/` in a title, become subfolders of yours: importing into `From Bob` puts a `Work/github` row
@@ -60,8 +61,8 @@ straight to and from another password manager on the same phone: see
 - Passkeys come across from Bitwarden's JSON export. Each becomes a passkey beside its login, and
   works on your phone like one Keylo made. Keylo uses P-256 passkeys, the kind nearly every site
   uses; any other kind is listed as skipped.
-- Rows without a password, and cards and identities in a CSV, aren't imported. The review lists
-  them with the reason. Bitwarden's JSON export brings cards and SSH keys.
+- Rows with nothing to keep (no password, username, website or notes), and cards and identities in
+  a CSV, aren't imported. The review lists them with the reason. Bitwarden's JSON export brings cards and SSH keys.
 - On your phone, you can skip the file: Android and iOS 26 can move logins, passkeys, one-time codes
   and notes straight from another password manager. See
   [Move between apps on your phone](/docs/mobile-app/#move-between-apps-on-your-phone).
@@ -144,3 +145,20 @@ than Keylo.
 
 A backup is your recovery kit if you forget your master passphrase or lose a computer. If you
 [sync](/docs/sync/), your other devices are a second copy.
+
+### Restore onto a fresh vault
+
+If your vault is missing, damaged, or you can't unlock it, Keylo's recovery screen does this for
+you. Choose **Restore from a backup file**, pick the file and type its password. Keylo checks the
+password first. Then it keeps the old vault file aside (as `keylo.db.damaged-<time>`), starts a new
+vault and restores the backup into it. On the desktop unlock screen, **Forgot your passphrase?**
+leads to the same choice. On a phone, the lock screen offers it.
+
+From a terminal:
+
+```bash
+keylo recover --new-vault        # keeps the old file aside, starts a new vault
+keylo restore ~/keylo-2026-12-04.keylo
+```
+
+See [When the vault can't open](/docs/reference/troubleshooting/#when-the-vault-cant-open).
