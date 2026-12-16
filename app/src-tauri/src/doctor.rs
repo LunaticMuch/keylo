@@ -2,7 +2,7 @@
 //! value to compare them, so it asks for the identity check; values never leave core. Combining
 //! asks for the approval signed changes need when grants or allowlists name the secrets it removes.
 
-use keylo_core::doctor::{self, MergeOutcome, Report};
+use keylo_core::doctor::{self, MergeOutcome, MergePreview, Report};
 use keylo_core::history::EarlierValue;
 use keylo_core::paths;
 use keylo_core::relocate;
@@ -24,10 +24,23 @@ pub async fn doctor_scan(window: WebviewWindow, state: State<'_, AppState>) -> R
         .map_err(err)
 }
 
+/// What combining `others` into `keeper` would leave, without changing anything. Secret fields are
+/// only named, never shown.
+#[tauri::command]
+pub async fn doctor_merge_preview(window: WebviewWindow, state: State<'_, AppState>, keeper: String, others: Vec<String>, choices: Option<doctor::Choices>) -> Res<MergePreview> {
+    ensure(&window, &state, "Keylo: preview combining duplicates", true).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        doctor::merge_preview(&SecretStore::default(), &SecretTypeCatalog::default(), &paths::data_dir(), &keeper, &others, &choices.unwrap_or_default())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err)
+}
+
 /// Combines `others` into `keeper`: fields only they have are copied, differing passwords kept in
 /// the keeper's earlier values, every rule repointed, and the others deleted.
 #[tauri::command]
-pub async fn doctor_merge(window: WebviewWindow, state: State<'_, AppState>, keeper: String, others: Vec<String>) -> Res<MergeOutcome> {
+pub async fn doctor_merge(window: WebviewWindow, state: State<'_, AppState>, keeper: String, others: Vec<String>, choices: Option<doctor::Choices>) -> Res<MergeOutcome> {
     let dir = paths::data_dir();
     if doctor::merge_needs_approval(&dir, &others) {
         let n = others.len() + 1;
@@ -37,7 +50,7 @@ pub async fn doctor_merge(window: WebviewWindow, state: State<'_, AppState>, kee
     }
     tauri::async_runtime::spawn_blocking(move || {
         let _acting = keylo_core::changes::acting_as("you (app)");
-        let outcome = doctor::merge(&SecretStore::default(), &SecretTypeCatalog::default(), &dir, &keeper, &others)?;
+        let outcome = doctor::merge(&SecretStore::default(), &SecretTypeCatalog::default(), &dir, &keeper, &others, &choices.unwrap_or_default())?;
         for w in &outcome.warnings {
             keylo_core::diag::warn("doctor", w.clone());
         }

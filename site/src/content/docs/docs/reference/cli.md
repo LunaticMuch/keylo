@@ -73,6 +73,14 @@ keylo get NAME [--clip] [--out FILE] [--field F] [--both]
 
 Print the value (a typed secret's main field, or --field F)
 
+### `keylo get`
+
+```
+keylo get NAME NAME... --json
+```
+
+Read several values with one approval (one prompt, not one each), printed as one JSON object keyed by the names as you gave them. Use name:field for a field and name@env for an environment
+
 ### `keylo otp`
 
 ```
@@ -680,10 +688,10 @@ Master passphrase for the vault, on top of your OS account (needed on a copied d
 ### `keylo config`
 
 ```
-keylo config hello session|always|never | session-minutes N | change-window-minutes N | clipboard-seconds N | audit-days N|forever | shortcut-start ask|no-ask | keep-codes-separate on|off
+keylo config hello session|always|never | session-minutes N | change-window-minutes N | app-read-minutes N | clipboard-seconds N | audit-days N|forever | shortcut-start ask|no-ask | keep-codes-separate on|off
 ```
 
-Change settings. change-window-minutes: after you approve a change to a secret with your identity check, more changes to secrets go through without asking for N minutes (default 1, 0 asks every time). shortcut-start: whether an app's shortcuts start it without asking while Keylo is unlocked and the Keylo app is open (default ask; with no-ask, any program on this computer could start your apps that way). keep-codes-separate: refuse to save a 2FA code in a login that has a password, everywhere (the app, phone, keylo and imports, which leave the code out and say so); codes already saved stay, and Doctor in the Keylo app lists the important ones (default off; on in the Paranoid profile). Changes to allowlists, access keys and settings always ask
+Change settings. change-window-minutes: after you approve a change to a secret with your identity check, more changes to secrets go through without asking for N minutes (default 1, 0 asks every time). app-read-minutes: when an app you started from Keylo has to ask before it reads a secret (the Keylo app isn't running), approving one read lets that app read its own secrets without asking for N minutes, while Keylo stays unlocked (default 5, 0 asks every time). shortcut-start: whether an app's shortcuts start it without asking while Keylo is unlocked and the Keylo app is open (default ask; with no-ask, any program on this computer could start your apps that way). keep-codes-separate: refuse to save a 2FA code in a login that has a password, everywhere (the app, phone, keylo and imports, which leave the code out and say so); codes already saved stay, and Doctor in the Keylo app lists the important ones (default off; on in the Paranoid profile). Changes to allowlists, access keys and settings always ask
 
 ### `keylo update`
 

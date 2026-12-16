@@ -1,9 +1,8 @@
 import { Fragment, useEffect, useState } from "react";
-import { AppWindow, Bot, Box, Check, Combine, Globe, KeyRound, RefreshCw, Server, Stethoscope } from "lucide-react";
-import { api, type CodeBeside, type DoctorGroup, type DoctorReport, type DoctorUser, type NoWebsite } from "../api";
+import { AppWindow, Bot, Box, Check, Combine, Eye, Globe, KeyRound, Pencil, RefreshCw, Server, Stethoscope } from "lucide-react";
+import { api, type CodeBeside, type DoctorGroup, type DoctorReport, type DoctorUser, type MergePreview, type NoWebsite } from "../api";
 import type { Run } from "../App";
 import InfoTip from "./InfoTip";
-import SlidePanel from "./SlidePanel";
 import { Modal, useToast } from "./ui";
 import "./doctor.css";
 
@@ -110,11 +109,11 @@ export default function DoctorTab({ run, report, scanning, onScan, onReport, onO
     api.doctorScan().then(onReport).catch(() => {});
   };
 
-  const combine = async (g: DoctorGroup, keeper: string) => {
+  const combine = async (g: DoctorGroup, keeper: string, choices: Record<string, string> = {}) => {
     setBusy(true);
     try {
       const others = g.members.map((m) => m.name).filter((n) => n !== keeper);
-      const r = await run(() => api.doctorMerge(keeper, others));
+      const r = await run(() => api.doctorMerge(keeper, others, choices));
       if (r) {
         const extraNote = r.keptInHistory ? ` The other password is in its history.` : "";
         finish([g.id], `Combined into ${r.keeper}.${extraNote}`);
@@ -148,6 +147,25 @@ export default function DoctorTab({ run, report, scanning, onScan, onReport, onO
       if (ok) {
         finish([g.id], g.section === "apart" ? "Marked as different accounts." : "Marked as not duplicates. Keylo won't suggest them again.");
       }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // One secret renamed from the dialog: its rules follow it. The dialog stays on the group if the
+  // secrets still match after the new name, else it closes.
+  const renameOne = async (from: string, to: string) => {
+    setBusy(true);
+    try {
+      const r = await run(() => api.doctorRename([[from, to]]));
+      if (!r) return false;
+      const fresh = await api.doctorScan().catch(() => null);
+      if (fresh) {
+        onReport(fresh);
+        setOpen(fresh.groups.find((x) => x.members.some((m) => m.name === to))?.id ?? null);
+      }
+      toast(`Renamed to ${to}.`);
+      return true;
     } finally {
       setBusy(false);
     }
@@ -263,7 +281,7 @@ export default function DoctorTab({ run, report, scanning, onScan, onReport, onO
           </div>
           {selected && (
             <GroupPanel key={selected.id} g={selected} busy={busy} onClose={() => setOpen(null)} onOpenSecret={onOpenSecret}
-              onCombine={(k) => combine(selected, k)} onDismiss={() => dismiss(selected)} onRename={() => rename(selected)} />
+              onCombine={(k, c) => combine(selected, k, c)} onRenameOne={renameOne} onDismiss={() => dismiss(selected)} onRename={() => rename(selected)} />
           )}
           </div>
         </>
@@ -436,17 +454,34 @@ function userText(u: DoctorUser): string {
   return `${what} ${u.direct.length ? "uses" : "can use"} ${names.join(" and ")}`;
 }
 
-function GroupPanel({ g, busy, onClose, onOpenSecret, onCombine, onDismiss, onRename }: {
+function GroupPanel({ g, busy, onClose, onOpenSecret, onCombine, onDismiss, onRename, onRenameOne }: {
   g: DoctorGroup;
   busy: boolean;
   onClose: () => void;
   onOpenSecret: (name: string) => void;
-  onCombine: (keeper: string) => void;
+  onCombine: (keeper: string, choices: Record<string, string>) => void;
   onDismiss: () => void;
   onRename: () => void;
+  onRenameOne: (from: string, to: string) => Promise<boolean>;
 }) {
   const [keeper, setKeeper] = useState(g.keeper);
-  const apart = g.section === "apart";
+  // The name being edited in the table's header, and its new text.
+  const [editing, setEditing] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
+  const saveName = async () => {
+    const from = editing;
+    const to = draft.trim();
+    if (!from || !to || to === from) { setEditing(null); return; }
+    if (await onRenameOne(from, to)) setEditing(null);
+  };
+  const [preview, setPreview] = useState<MergePreview | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const [previewError, setPreviewError] = useState("");
+  // Per field, whose value the kept secret takes (unset: the kept one's own).
+  const [choices, setChoices] = useState<Record<string, string>>({});
+  // Look-alikes can still be combined, if they turn out to be one account after all.
+  const [asSame, setAsSame] = useState(false);
+  const apart = g.section === "apart" && !asSame;
   const others = g.members.filter((m) => m.name !== keeper).map((m) => m.name);
   const otherText = others.length === 1 ? others[0] : `${others.slice(0, -1).join(", ")} and ${others[others.length - 1]}`;
   const valueDiffers = g.rows.some((r) => (r.label === "Password" || r.label === "Value") && r.differs);
@@ -460,12 +495,26 @@ function GroupPanel({ g, busy, onClose, onOpenSecret, onCombine, onDismiss, onRe
         ...(!keeperIsLink ? ["Fields only the other has (like 2FA codes) are copied over."] : []),
         `Agent, app and sync rules that named ${others.length === 1 ? "it" : "them"} now point to ${keeper}.`,
       ];
+  // A preview is for one choice of keeper: picking another clears it.
+  useEffect(() => { setChoices({}); }, [keeper]);
+  useEffect(() => { setPreview(null); setPreviewError(""); }, [keeper, choices]);
+  const picked = Object.fromEntries(Object.entries(choices).filter(([, from]) => from !== keeper));
+  const pick = (field: string, from: string) => setChoices((c) => ({ ...c, [field]: from }));
+  const showPreview = async () => {
+    setPreviewing(true);
+    setPreviewError("");
+    try {
+      setPreview(await api.doctorMergePreview(keeper, others, picked));
+    } catch (e) {
+      setPreviewError(String(e));
+    } finally {
+      setPreviewing(false);
+    }
+  };
   const action = apart ? "Rename both" : keeperIsLink && g.kind === "linkCopy" ? "Use the link only" : `Combine into ${keeper}`;
 
-  return (
-    <SlidePanel label={namesOf(g)} onClose={onClose} title={namesOf(g)}
-      icon={<span className={`doctor-panel-icon ${g.section}`} aria-hidden><Stethoscope size={18} /></span>}
-      status={<span className={`doctor-chip ${g.section}`}>{tagOf(g)}</span>}>
+  const body = (
+    <>
       <div>
         <div className="apps-info-label">Why Keylo matched them</div>
         <p className="small-text">{g.detail}</p>
@@ -480,7 +529,15 @@ function GroupPanel({ g, busy, onClose, onOpenSecret, onCombine, onDismiss, onRe
                 <th scope="col"><span className="sr-only">Field</span></th>
                 {g.members.map((m) => (
                   <th key={m.name} scope="col">
-                    {apart ? (
+                    {editing === m.name ? (
+                      <form className="doctor-name-edit" onSubmit={(e) => { e.preventDefault(); void saveName(); }}>
+                        <input autoFocus value={draft} disabled={busy} aria-label={`New name for ${m.name}`}
+                          onChange={(e) => setDraft(e.target.value)}
+                          onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setEditing(null); } }} />
+                        <button type="submit" className="doctor-use on" disabled={busy}>Save</button>
+                        <button type="button" className="doctor-use" onClick={() => setEditing(null)}>Cancel</button>
+                      </form>
+                    ) : <div className="doctor-name-cell">{apart ? (
                       <button className="link-button doctor-col-name" onClick={() => onOpenSecret(m.name)}>{m.name}</button>
                     ) : (
                       <label className={`doctor-keep${keeper === m.name ? " on" : ""}`}>
@@ -489,6 +546,13 @@ function GroupPanel({ g, busy, onClose, onOpenSecret, onCombine, onDismiss, onRe
                         <small>{keeper === m.name ? "Keep" : "Remove"}</small>
                       </label>
                     )}
+                    {!m.linked && (
+                      <button type="button" className="icon-button small doctor-name-pencil" title="Rename" aria-label={`Rename ${m.name}`}
+                        disabled={busy} onClick={() => { setEditing(m.name); setDraft(m.name); }}>
+                        <Pencil size={13} />
+                      </button>
+                    )}
+                    </div>}
                   </th>
                 ))}
               </tr>
@@ -497,24 +561,50 @@ function GroupPanel({ g, busy, onClose, onOpenSecret, onCombine, onDismiss, onRe
               {g.rows.map((r) => (
                 <tr key={r.label} className={r.differs ? "differs" : undefined}>
                   <th scope="row">{r.label}</th>
-                  {r.values.map((v, i) => <td key={i}>{v}</td>)}
+                  {r.values.map((v, i) => {
+                    const name = g.members[i]?.name;
+                    if (apart || !r.field || !name) return <td key={i}>{v}</td>;
+                    const using = (choices[r.field] ?? keeper) === name;
+                    return (
+                      <td key={i} className={using ? "doctor-using" : undefined}>
+                        <span>{v}</span>
+                        <button type="button" className={`doctor-use${using ? " on" : ""}`} aria-pressed={using}
+                          title={using ? `${keeper} gets this ${r.label.toLowerCase()}` : `Give ${keeper} this ${r.label.toLowerCase()}`}
+                          onClick={() => pick(r.field!, name)}>
+                          {using ? <><Check size={12} /> Using</> : "Use this"}
+                        </button>
+                      </td>
+                    );
+                  })}
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
-        <p className="muted small-text doctor-legend"><span className="doctor-differs-dot" aria-hidden /> Differs · Values stay hidden: Keylo compares them without showing them.</p>
+        <p className="muted small-text doctor-legend"><span className="doctor-differs-dot" aria-hidden /> Differs · Values stay hidden: Keylo compares them without showing them.{!apart && g.rows.some((r) => r.field) && " Use this picks whose value the one you keep gets; a password it replaces is kept in its earlier passwords."}</p>
       </div>
 
       <div className={`doctor-plan ${apart ? "apart" : ""}`}>
         <div className="apps-info-label">{apart ? "What Keylo suggests" : "If you combine them"}</div>
         <ul>{plan.map((p) => <li key={p}>{p}</li>)}</ul>
         <div className="doctor-actions">
-          <button className="button primary" disabled={busy || (apart && g.renames.length === 0)} onClick={() => (apart ? onRename() : onCombine(keeper))}>
+          <button className="button primary" disabled={busy || (apart && g.renames.length === 0)} onClick={() => (apart ? onRename() : onCombine(keeper, picked))}>
             {busy ? "Working…" : action}
           </button>
-          <button className="button" disabled={busy} onClick={onDismiss}>{apart ? "Leave as is" : "Not duplicates"}</button>
+          {!apart && (
+            <button className="button" disabled={busy || previewing} onClick={() => (preview ? setPreview(null) : showPreview())}>
+              <Eye size={15} /> {previewing ? "Working it out…" : preview ? "Hide preview" : "Preview"}
+            </button>
+          )}
+          {g.section === "apart" && (
+            <button className="button" disabled={busy} onClick={() => setAsSame(!asSame)}>
+              {asSame ? "Back to renaming" : "They're one account: combine"}
+            </button>
+          )}
+          <button className="button" disabled={busy} onClick={onDismiss}>{apart || asSame ? "Leave as is" : "Not duplicates"}</button>
         </div>
+        {previewError && <p className="small-text error-text">{previewError}</p>}
+        {preview && <PreviewView p={preview} />}
       </div>
 
       {g.users.length > 0 && (
@@ -531,6 +621,55 @@ function GroupPanel({ g, busy, onClose, onOpenSecret, onCombine, onDismiss, onRe
           </ul>
         </div>
       )}
-    </SlidePanel>
+    </>
+  );
+  // A dialog, not the docked panel: several secrets side by side need the room.
+  return (
+    <Modal title={namesOf(g)} onClose={onClose} wide>
+      <div className="doctor-modal">
+        <span className={`doctor-chip ${g.section}`}>{tagOf(g)}</span>
+        {body}
+      </div>
+    </Modal>
+  );
+}
+
+/** What combining would leave: the kept secret's fields afterwards (secret ones never shown). */
+function PreviewView({ p }: { p: MergePreview }) {
+  const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+  return (
+    <div className="doctor-preview" aria-label="Preview of the result">
+      <div className="apps-info-label">{p.keeper} afterwards</div>
+      <table className="doctor-preview-table">
+        <tbody>
+          {p.fields.map((f) => (
+            <tr key={f.label} className={f.changed ? "changed" : undefined}>
+              <th scope="row">{f.label}</th>
+              <td>
+                {f.secret ? <span className="muted">Hidden{f.changed ? " · added from the other" : ""}</span>
+                  : (f.value ?? "").split("\n").map((line, i) => <div key={i} className={f.label === "Website" ? "mono" : undefined}>{line}</div>)}
+              </td>
+            </tr>
+          ))}
+          {p.notes && (
+            <tr className={p.copied.includes("Notes") ? "changed" : undefined}>
+              <th scope="row">Notes</th>
+              <td className="doctor-preview-notes">{p.notes}</td>
+            </tr>
+          )}
+          {p.earlierFrom.length > 0 && (
+            <tr className="changed">
+              <th scope="row">Earlier passwords</th>
+              <td>{count(p.earlierFrom.length, "password")} kept, from {[...new Set(p.earlierFrom)].join(", ")}</td>
+            </tr>
+          )}
+          {p.siteRules.length > 0 && <tr><th scope="row">Site rules</th><td className="mono">{p.siteRules.join(", ")}</td></tr>}
+          {p.commandRules.length > 0 && <tr><th scope="row">Command rules</th><td className="mono">{p.commandRules.join(", ")}</td></tr>}
+          {p.appOnly && <tr><th scope="row">Access</th><td>Keylo app only</td></tr>}
+        </tbody>
+      </table>
+      <p className="muted small-text"><span className="doctor-differs-dot" aria-hidden /> Changes · Deleted: {p.removed.join(", ")}</p>
+      {p.warnings.map((w) => <p key={w} className="small-text warn-text">{w}</p>)}
+    </div>
   );
 }

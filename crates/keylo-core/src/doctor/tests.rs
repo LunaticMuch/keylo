@@ -160,7 +160,7 @@ fn merge_copies_fields_keeps_history_and_repoints_references() {
     config.save_to(&dir).unwrap();
     HeadlessPlan::in_dir(&dir).add("work/aws", true).unwrap();
 
-    let out = merge(&s, &types, &dir, "aws/prod-admin", &["work/aws".into()]).unwrap();
+    let out = merge(&s, &types, &dir, "aws/prod-admin", &["work/aws".into()], &Choices::new()).unwrap();
     assert_eq!(out.removed, ["work/aws"]);
     assert_eq!(out.kept_in_history, 1);
     assert!(out.copied.iter().any(|c| c == "One-time code"), "{:?}", out.copied);
@@ -171,6 +171,9 @@ fn merge_copies_fields_keeps_history_and_repoints_references() {
     let fields = types::read_fields(&t, &kept.info, &kept.value, false);
     assert_eq!(fields["password"], "newer");
     assert!(fields.contains_key("totp"));
+    // Both sign-in pages are kept, the keeper's first.
+    assert_eq!(fields["url"], "https://signin.aws.amazon.com\nhttps://console.aws.amazon.com");
+    assert!(out.copied.iter().any(|c| c == "Website"), "{:?}", out.copied);
     assert!(!fields.contains_key(crate::history::KEY), "history never shows as a field");
     let h = crate::history::list(&s, "aws/prod-admin").unwrap();
     assert_eq!(h.len(), 1);
@@ -199,7 +202,7 @@ fn merge_refuses_to_lose_a_plain_value() {
     let (s, dir) = setup();
     plain(&s, "a", "one");
     plain(&s, "b", "two");
-    let e = merge(&s, &SecretTypeCatalog::in_dir(&dir), &dir, "a", &["b".into()]).unwrap_err();
+    let e = merge(&s, &SecretTypeCatalog::in_dir(&dir), &dir, "a", &["b".into()], &Choices::new()).unwrap_err();
     assert!(e.to_string().contains("different value"), "{e}");
     assert!(s.exists("b").unwrap(), "nothing changed");
 }
@@ -214,4 +217,71 @@ fn matcher_finds_logins_and_values() {
     assert!(m.login("https://github.com", "other").is_empty());
     assert_eq!(m.value(b"abc", ""), ["token"]);
     assert!(m.taken("GITHUB"));
+}
+
+#[test]
+fn merge_keeps_both_notes_and_does_not_repeat_websites() {
+    let (s, dir) = setup();
+    let types = SecretTypeCatalog::in_dir(&dir);
+    login(&s, "github", "https://github.com", "ada", "same", None);
+    login(&s, "web/github", "https://GitHub.com\nhttps://gist.github.com", "ada", "same", None);
+    for (name, note) in [("github", "Work account"), ("web/github", "Recovery codes in the safe")] {
+        let mut d = SecretDraft::from_secret(&s.get(name).unwrap());
+        d.notes = Some(note.into());
+        s.save(&d, Some(name)).unwrap();
+    }
+    merge(&s, &types, &dir, "github", &["web/github".into()], &Choices::new()).unwrap();
+    let kept = s.get("github").unwrap();
+    let t = types.find(Some("login")).unwrap().unwrap();
+    let fields = types::read_fields(&t, &kept.info, &kept.value, false);
+    assert_eq!(fields["url"], "https://github.com\nhttps://gist.github.com", "same address in another case isn't repeated");
+    let notes = kept.info.notes.unwrap();
+    assert!(notes.starts_with("Work account") && notes.contains("From 'web/github':\nRecovery codes in the safe"), "{notes}");
+}
+
+#[test]
+fn preview_shows_the_result_and_changes_nothing() {
+    let (s, dir) = setup();
+    let types = SecretTypeCatalog::in_dir(&dir);
+    login(&s, "aws/prod-admin", "https://signin.aws.amazon.com", "admin", "newer", None);
+    login(&s, "work/aws", "https://console.aws.amazon.com", "admin", "older", Some("JBSWY3DPEHPK3PXP"));
+    let p = merge_preview(&s, &types, &dir, "aws/prod-admin", &["work/aws".into()], &Choices::new()).unwrap();
+    assert_eq!(p.removed, ["work/aws"]);
+    assert_eq!(p.earlier_from, ["work/aws"]);
+    let field = |l: &str| p.fields.iter().find(|f| f.label == l).unwrap();
+    assert_eq!(field("Website").value.as_deref(), Some("https://signin.aws.amazon.com\nhttps://console.aws.amazon.com"));
+    assert!(field("Website").changed);
+    assert!(!field("Username").changed);
+    assert!(field("Password").secret && field("Password").value.is_none(), "secret values are never in a preview");
+    assert!(field("One-time code").changed && field("One-time code").value.is_none());
+    // Nothing changed.
+    assert!(s.exists("work/aws").unwrap());
+    assert!(crate::history::list(&s, "aws/prod-admin").unwrap().is_empty());
+}
+
+#[test]
+fn a_login_without_a_username_joins_the_sites_one_account_and_choices_pick_values() {
+    let (s, dir) = setup();
+    let types = SecretTypeCatalog::in_dir(&dir);
+    login(&s, "shop", "https://www.shop.example", "ada@example.com", "old-pass", None);
+    login(&s, "shop 2", "https://shop.example/login", "", "new-pass", None);
+    let report = scan(&s, &types, &dir).unwrap();
+    let g = report.groups.iter().find(|g| g.members.len() == 2 && g.members.iter().any(|m| m.name == "shop 2")).expect("grouped");
+    assert_eq!(g.kind, Kind::Newer);
+    assert!(g.why.contains("no username"), "{}", g.why);
+    assert_eq!(g.rows.iter().find(|r| r.label == "Password").and_then(|r| r.field.as_deref()), Some("password"));
+
+    // Keep "shop" with its username, but take the other's password: the old one goes to history.
+    let mut choices = Choices::new();
+    choices.insert("password".into(), "shop 2".into());
+    let p = merge_preview(&s, &types, &dir, "shop", &["shop 2".into()], &choices).unwrap();
+    assert_eq!(p.earlier_from, ["shop"]);
+    merge(&s, &types, &dir, "shop", &["shop 2".into()], &choices).unwrap();
+    let kept = s.get("shop").unwrap();
+    let t = types.find(Some("login")).unwrap().unwrap();
+    let fields = types::read_fields(&t, &kept.info, &kept.value, false);
+    assert_eq!(fields["password"], "new-pass");
+    assert_eq!(kept.info.username.as_deref(), Some("ada@example.com"));
+    assert_eq!(&*crate::history::value(&s, "shop", 0).unwrap(), "old-pass");
+    assert_eq!(crate::history::list(&s, "shop").unwrap().len(), 1, "the chosen password isn't also in history");
 }

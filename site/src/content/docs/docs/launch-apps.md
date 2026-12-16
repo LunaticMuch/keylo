@@ -130,15 +130,21 @@ The app runs with its key in `KEYLO_ACCESS_KEY`, its name in `KEYLO_APP`, and th
 | --- | --- | --- |
 | A one-time code | `keylo otp brokers/etrade` | Only the 6-digit code |
 | A password or other field | `keylo get brokers/etrade:password` | Yes |
+| Several values at once | `keylo get apple/key apple/key-id apple/issuer --json` | Yes, as one JSON object |
 | To hand a secret to another program | `keylo run --env TOKEN=api-key -- tool` | No, the other program gets it |
 | An API call | `keylo call POST https://api.example.com/orders --auth api-key --body '{...}'` | No, Keylo makes the call |
 
 Prefer `keylo call` when the service has an API. The app gets the response, and the secret never
 enters the app at all.
 
+When the app needs several values together, like a build that signs with a key, its ID and its
+issuer, read them in one `keylo get … --json`. That's one approval for all of them, not one each,
+which matters most when the app wasn't started through Keylo and every read asks.
+
 While Keylo is unlocked, the app gets the secrets you gave it without asking you. If Keylo is
 locked (you locked it, your screen locked, the session ran out, or you quit Keylo), the next request
-asks you to unlock, and the ones after it go through again. Keylo doesn't keep a copy for the app: a
+asks you to unlock, and the ones after it go through again. (After Keylo restarts, that first request
+asks whether the app may keep its access: see [When you quit or restart Keylo](#when-you-quit-or-restart-keylo).) Keylo doesn't keep a copy for the app: a
 value the app already read stays in the app's memory, so locking only affects what it asks for next.
 
 An app can use only the secrets you gave it. If it asks for any other secret, Keylo refuses: there's
@@ -206,11 +212,22 @@ Adding an app doesn't override anything:
 - **Keylo app only** secrets stay out of reach.
 - **"Always ask" environments** still ask every time.
 
-## When you quit Keylo
+## When you quit or restart Keylo
 
-Quitting the Keylo app locks Keylo. An app you started from Keylo keeps running, but it loses its
-key: the next time it needs a secret, Keylo asks you each time. Start it from Keylo again to get back
-to no prompts.
+Quitting the Keylo app locks Keylo. An app you started from Keylo keeps running, and its access waits
+for Keylo to come back:
+
+- **Keylo restarts or updates.** The next time the app asks for a secret, Keylo asks you once:
+  "Keylo restarted while Doughjo was running. Let it keep using its secrets until it closes?" Say
+  yes, and that also unlocks Keylo, so the app's next requests go through without asking, as before.
+  Say no, and the app has to ask each time until you start it again from Keylo.
+- **Keylo stays closed.** Each request asks you. After you approve one, Keylo remembers it for that
+  app for 5 minutes while Keylo stays unlocked, so the app's next requests in that time go through.
+  This covers only the secrets you gave the app, and only while its program hasn't changed. Change
+  the time with `keylo config app-read-minutes N` (0 to 60, and 0 asks every time).
+
+Keylo can only bring the app's access back if the app is still the same running program it started.
+If the app closed meanwhile, start it from Keylo again.
 
 ## When the app updates
 
