@@ -8,8 +8,10 @@
 #              outside the repo never runs on that machine. The Mac is shared and limited, so a PR
 #              or push runs macOS only when it changes Rust code or the Mac packaging (see `scope`);
 #              a run by hand always includes it.
+#              Linux is the oldest Ubuntu we support, the one release.yml builds on.
 #   phone      the phone crate (crates/keylo-ffi, its own workspace) on Linux
-#   app        the desktop app's front end: type check and production build
+#   app        the desktop app's front end: type check and production build; the browser extension's
+#              tests
 #   docs       the keylo.dev site: build and internal link check
 name: tests
 
@@ -61,7 +63,7 @@ jobs:
           fi
           include='[
             {"os":"windows","runner":"windows-latest","crates":"-p keylo-core -p keylo-cli"},
-            {"os":"linux","runner":"ubuntu-24.04","crates":"-p keylo-core -p keylo-platform -p keylo-cli"}'
+            {"os":"linux","runner":"ubuntu-22.04","crates":"-p keylo-core -p keylo-platform -p keylo-cli"}'
           if [ "$mac" = true ]; then
             include="$include"',
             {"os":"macos","runner":"keylo-mac","crates":"-p keylo-core -p keylo-platform -p keylo-cli"}'
@@ -90,6 +92,9 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: runner.environment == 'github-hosted'
+        with:
+          # C libraries built on one Ubuntu version don't link on an older one.
+          key: ${{ matrix.runner }}
       # On the self-hosted Mac, build outside the checkout (which is cleaned every run) so builds
       # stay incremental between runs.
       - name: Build directory
@@ -152,6 +157,8 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm run build
+      - name: Browser extension
+        run: for t in browser/test/*.test.js; do node "$t" || exit 1; done
 
   docs:
     runs-on: ubuntu-24.04
