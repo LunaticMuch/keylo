@@ -4,8 +4,12 @@
 //   /download/<name>  Counts the download, then redirects to the release file, exactly as
 //                     public/_redirects says (that file stays the one list of download links).
 //                     The count holds the link's name, the country and the region (state or
-//                     province) Cloudflare places the request in, and the time. No IP address,
-//                     no user agent, no cookie, nothing that tells two visitors apart.
+//                     province) Cloudflare places the request in, the time, and where it started:
+//                     the keylo.dev page, the other site that sent the visitor (its name only) and
+//                     a ?ref= tag (src/scripts/download-source.js), the kind of system and browser,
+//                     the main language, and whether it came from a cloud or data center network.
+//                     No IP address, no full user agent, no cookie, nothing that tells two visitors
+//                     apart.
 //   /api/stats        The numbers the /stats page shows, as JSON: GitHub's download counts for
 //                     every release plus the downloads counted above.
 //
@@ -13,7 +17,8 @@
 //   CF_ACCOUNT_ID       the account id, for the Analytics Engine SQL API
 //   CF_ANALYTICS_TOKEN  an API token with Account Analytics: Read (secret)
 //   GITHUB_TOKEN        optional, read-only; raises GitHub's API limit (secret)
-// Without the first two, /api/stats still returns GitHub's numbers and leaves the site's out.
+// Without the first two, /api/stats still returns GitHub's numbers; the site's part says
+// which setting is missing, and the answer isn't cached.
 // These are the Worker's own settings; the ones under Settings → Build reach only the build.
 //
 // When GitHub or Analytics Engine doesn't answer, the last numbers that loaded are served instead,
@@ -70,9 +75,11 @@ function download(request, env, path) {
     const cf = request.cf ?? {};
     const name = path.slice('/download/'.length) || 'releases-page';
     // Not awaited: Analytics Engine writes in the background and never delays the redirect.
+    const d = downloadDetail(request);
     env.DOWNLOADS.writeDataPoint({
       indexes: [name],
-      blobs: [name, String(cf.country ?? ''), String(cf.region ?? '')],
+      // blob10 (network) is never empty, so it also marks downloads counted with these details.
+      blobs: [name, String(cf.country ?? ''), String(cf.region ?? ''), d.page, d.from, d.ref, d.system, d.browser, d.language, d.network],
       doubles: [1],
     });
   }
@@ -80,6 +87,60 @@ function download(request, env, path) {
     status: target.status,
     headers: { Location: target.to, 'Cache-Control': 'no-store' },
   });
+}
+
+// Cloud and hosting networks, by the name Cloudflare gives the request's network. A download from
+// one is most likely a script, a CI job or a server, not a person at a browser.
+const CLOUD = /amazon|aws|google cloud|google llc|microsoft|azure|digitalocean|hetzner|ovh|linode|akamai|oracle|alibaba|tencent|vultr|contabo|scaleway|github|fastly|cloudflare|leaseweb|hostinger|ionos/i;
+
+/** The details counted with a download, from the request only. */
+export function downloadDetail(request) {
+  const url = new URL(request.url);
+  const ua = request.headers.get('user-agent') ?? '';
+  let page = '';
+  try {
+    const referer = new URL(request.headers.get('referer') ?? '');
+    if (referer.hostname === url.hostname) {
+      page = referer.pathname.replace(/[^A-Za-z0-9/_.-]/g, '').slice(0, 60) || '/';
+    }
+  } catch {
+    // No page: a direct link, a script, or a browser that doesn't say.
+  }
+  const from = (url.searchParams.get('from') ?? '').toLowerCase().replace(/^www\./, '');
+  const ref = (url.searchParams.get('ref') ?? '').toLowerCase();
+  const lang = (request.headers.get('accept-language') ?? '').split(',')[0].trim();
+  const language = /^[a-z]{2,3}(-[A-Za-z]{2})?$/i.test(lang) ? lang.replace(/^([a-z]+)(-[a-z]+)?$/i, (_, l, r = '') => l.toLowerCase() + r.toUpperCase()) : '';
+  return {
+    page,
+    from: /^[a-z0-9.-]{1,60}$/.test(from) ? from : '',
+    ref: /^[a-z0-9_-]{1,32}$/.test(ref) ? ref : '',
+    ...systemAndBrowser(ua),
+    language,
+    network: CLOUD.test(String(request.cf?.asOrganization ?? '')) ? 'cloud' : 'other',
+  };
+}
+
+/** The kind of system and browser, from the user agent. Only these names are kept. */
+export function systemAndBrowser(ua) {
+  if (/^(curl|wget|powershell|go-http-client|python|node|winget|chocolatey|homebrew)/i.test(ua) || /WindowsPowerShell/i.test(ua)) {
+    const tool = /PowerShell/i.test(ua) ? 'powershell' : (ua.match(/^[A-Za-z-]+/)?.[0] ?? 'other').toLowerCase();
+    return { system: 'Command line', browser: tool };
+  }
+  const system = /Android/i.test(ua) ? 'Android'
+    : /iPhone|iPad|iPod/i.test(ua) ? 'iOS'
+    : /CrOS/i.test(ua) ? 'ChromeOS'
+    : /Windows/i.test(ua) ? 'Windows'
+    : /Mac OS X|Macintosh/i.test(ua) ? 'macOS'
+    : /Linux|X11/i.test(ua) ? 'Linux'
+    : 'Other';
+  const browser = /Edg\//.test(ua) ? 'Edge'
+    : /OPR\/|Opera/.test(ua) ? 'Opera'
+    : /SamsungBrowser/.test(ua) ? 'Samsung Internet'
+    : /Firefox\/|FxiOS/.test(ua) ? 'Firefox'
+    : /Chrome\/|CriOS/.test(ua) ? 'Chrome'
+    : /Safari\//.test(ua) ? 'Safari'
+    : 'Other';
+  return { system, browser };
 }
 
 async function stats(request, env, ctx) {
@@ -127,8 +188,9 @@ async function orLast(part, request, ctx, load) {
     }
     return numbers;
   } catch (error) {
+    const reason = String(error?.message ?? error);
     const last = await caches.default.match(key);
-    return last ? { ...(await last.json()), stale: true } : { error: String(error?.message ?? error) };
+    return last ? { ...(await last.json()), stale: true, reason } : { error: reason };
   }
 }
 
@@ -164,7 +226,7 @@ export function classify(name) {
  * project fetches each new file once (signatures, SHA256SUMS.txt and latest.json included), so a
  * file nobody installed still shows 1. Taken off each file's count.
  */
-export const AUTOMATED_PER_FILE = 1;
+const AUTOMATED_PER_FILE = 1;
 
 /** A file's GitHub download count, less the automated fetch. */
 export function realDownloads(count) {
@@ -230,16 +292,32 @@ async function githubStats(env) {
 
 // ---- The site's own counts (Analytics Engine) ------------------------------------------------
 
-async function siteStats(env) {
-  if (!env.CF_ACCOUNT_ID || !env.CF_ANALYTICS_TOKEN) {
-    return null;
+/** Throws, naming the settings that are missing (never their values). */
+function needAnalytics(env) {
+  const missing = ['CF_ACCOUNT_ID', 'CF_ANALYTICS_TOKEN'].filter((name) => !env[name]);
+  if (missing.length) {
+    throw new Error(`${missing.join(' and ')} ${missing.length > 1 ? "aren't" : "isn't"} set in the Worker's Variables and Secrets`);
   }
+}
+
+async function siteStats(env) {
+  needAnalytics(env);
   const since = `timestamp > NOW() - INTERVAL '${DAYS}' DAY`;
-  const [links, countries, regions, days] = await Promise.all([
+  // Only downloads counted with the details (blob10 is set on every one of those).
+  const detailed = `${since} AND blob10 != ''`;
+  const by = (cols, as, extra = '') =>
+    sql(env, `SELECT ${cols}, SUM(_sample_interval) AS n FROM ${DATASET} WHERE ${detailed}${extra} GROUP BY ${as} ORDER BY n DESC LIMIT 30`);
+  const [links, countries, regions, days, sources, tags, pages, systems, languages, networks] = await Promise.all([
     sql(env, `SELECT blob1 AS name, SUM(_sample_interval) AS n FROM ${DATASET} WHERE ${since} GROUP BY name ORDER BY n DESC`),
     sql(env, `SELECT blob2 AS country, SUM(_sample_interval) AS n FROM ${DATASET} WHERE ${since} GROUP BY country ORDER BY n DESC LIMIT 50`),
     sql(env, `SELECT blob2 AS country, blob3 AS region, SUM(_sample_interval) AS n FROM ${DATASET} WHERE ${since} AND blob3 != '' GROUP BY country, region ORDER BY n DESC LIMIT 50`),
     sql(env, `SELECT toStartOfInterval(timestamp, INTERVAL '1' DAY) AS day, SUM(_sample_interval) AS n FROM ${DATASET} WHERE ${since} GROUP BY day ORDER BY day`),
+    by('blob5 AS source', 'source'),
+    by('blob6 AS tag', 'tag', " AND blob6 != ''"),
+    by('blob4 AS page', 'page'),
+    by('blob7 AS system, blob8 AS browser', 'system, browser'),
+    by('blob9 AS language', 'language'),
+    by('blob10 AS network', 'network'),
   ]);
   const num = (rows) => rows.map((row) => ({ ...row, n: Number(row.n) }));
   return {
@@ -247,6 +325,12 @@ async function siteStats(env) {
     countries: num(countries).filter((row) => row.country),
     regions: num(regions),
     days: num(days).map((row) => ({ day: String(row.day).slice(0, 10), n: row.n })),
+    sources: num(sources),
+    tags: num(tags),
+    pages: num(pages),
+    systems: num(systems),
+    languages: num(languages),
+    networks: num(networks),
   };
 }
 

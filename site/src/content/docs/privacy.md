@@ -5,7 +5,7 @@ tableOfContents: true
 editUrl: false
 ---
 
-_Last updated: December 15, 2026_
+_Last updated: December 18, 2026_
 
 This policy covers the Keylo desktop app, the `keylo` command line, the Keylo mobile app ("Keylo
 Vault"), the Keylo browser extension and this website. "We" means Admonis LLC, the company that makes Keylo. Using Keylo is also
@@ -168,14 +168,28 @@ There's nothing for us to sell or share.
 
 ## This website
 
-keylo.dev is a website hosted by Cloudflare. It doesn't use cookies, analytics or trackers, and
-its fonts are served from keylo.dev itself. Cloudflare handles the requests and may keep standard
+keylo.dev is a website hosted by Cloudflare. It doesn't use cookies, analytics or trackers, and its
+fonts are served from keylo.dev itself. It counts downloads, as below, and nothing else you do
+there. Cloudflare handles the requests and may keep standard
 server logs, under [Cloudflare's privacy policy](https://www.cloudflare.com/privacypolicy/).
 
 When you click a download button, keylo.dev counts the download, then sends your browser to the
-file on GitHub. The count holds only which file, the time, and the country and state or region
-Cloudflare places the request in. We never see or keep your IP address, and nothing in the count
-tells you apart from anyone else. The totals are public on the [downloads page](/stats/).
+file on GitHub. The count holds only:
+
+- which file, and the time
+- the country and state or region Cloudflare places the request in
+- the keylo.dev page the button was on
+- the name of the other website that sent you to keylo.dev, if one did (like `reddit.com`, never
+  the page), and the tag of a tagged link you came in on (like `keylo.dev/?ref=reddit`)
+- the kind of system and browser (like "Windows" and "Edge"), not their versions
+- the first language your browser asks for
+- whether the request came from a cloud or data center network
+
+To know where you came from, the site keeps that website's name and the tag in your browser for
+the current tab only (session storage, not a cookie), and adds them to the download link when you
+click it. They're gone when you close the tab. We never see or keep your IP address, and nothing in
+the count tells you apart from anyone else. The totals are public on the
+[downloads page](/stats/).
 
 ## Children
 
